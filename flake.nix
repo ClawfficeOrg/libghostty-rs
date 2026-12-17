@@ -19,7 +19,8 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     ghostty = {
-      url = "github:ghostty-org/ghostty/521cf2c5d30bd48028ca61546c64e7913764073d";
+      # vt-1.1.0, pinned by commit so tag changes cannot alter the source.
+      url = "github:ghostty-org/ghostty/58deb5fb92503433c9da25047f9e7932b0ef1a2c";
     };
   };
 
@@ -39,7 +40,7 @@
           overlays = [(import rust-overlay)];
         };
 
-        rustVersion = "1.90.0";
+        rustVersion = "1.100.0";
         # crane's devShell puts this toolchain's cargo/rustc ahead of the
         # devToolchain in packages, so it must carry the cross targets too or
         # its sysroot (without their std) shadows the devToolchain's.
@@ -47,7 +48,8 @@
           targets = rustTargets;
         };
         rustTargets =
-          pkgs.lib.optionals pkgs.stdenv.isLinux [
+          ["wasm32-unknown-unknown"]
+          ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
             "x86_64-unknown-linux-gnu"
             "x86_64-unknown-linux-musl"
           ]
@@ -87,7 +89,40 @@
             (previousAttrs.patches or [])
             ++ ["${ghostty}/nix/patches/zig-0.17-ios-process-replace.patch"];
         });
-        ghosttyLib = ghostty.packages.${system}.libghostty-vt;
+        ghosttySourceLib = ghostty.packages.${system}.libghostty-vt;
+        # The release contains a universal macOS archive, but no dylib. Keep
+        # the upstream derivation for dynamic-link coverage and use the signed
+        # release's checksum for ordinary static builds. Tie it to the source
+        # pin so a later bindings bump cannot silently use an older archive.
+        ghosttyLib =
+          if pkgs.stdenv.isDarwin
+          then
+            assert ghostty.rev == "58deb5fb92503433c9da25047f9e7932b0ef1a2c";
+              pkgs.runCommand "libghostty-vt-1.1.0-macos" {
+                src = pkgs.fetchurl {
+                  url = "https://release.files.ghostty.org/libghostty-vt/1.1.0/ghostty-vt-1.1.0.xcframework.zip";
+                  sha256 = "sha256-tfOLQ4sVKpgU7LF7l7gwPmGlZTNhMDT0SGr0OV3vI2o=";
+                };
+                nativeBuildInputs = [pkgs.unzip];
+              } ''
+                unzip -q "$src"
+                slice=ghostty-vt.xcframework/macos-arm64_x86_64
+                mkdir -p "$out/lib/pkgconfig"
+                cp "$slice/libghostty-vt.a" "$out/lib/"
+                cp -R "$slice/Headers" "$out/include"
+                cat > "$out/lib/pkgconfig/libghostty-vt-static.pc" <<EOF
+                prefix=$out
+                libdir=\''${prefix}/lib
+                includedir=\''${prefix}/include
+
+                Name: libghostty-vt-static
+                Description: Ghostty VT library (static)
+                Version: 1.1.0
+                Libs: -L\''${libdir} -lghostty-vt
+                Cflags: -I\''${includedir}
+                EOF
+              ''
+          else ghosttySourceLib;
 
         miriCommand = pkgs.writeShellApplication {
           name = "libghostty-miri";
@@ -130,7 +165,7 @@
             # doc-checked or tested in CI. Setting it in the shared arguments
             # also builds the dependency artifacts with it, so the checks
             # below don't each rebuild png and its dependencies.
-            cargoExtraArgs = "--locked --features libghostty-vt-sys/pkg-config --features libghostty-vt/png";
+            cargoExtraArgs = "--locked --features libghostty-vt/png";
 
             nativeBuildInputs = [
               pkgs.pkg-config
@@ -164,6 +199,8 @@
             inherit cargoArtifacts;
           }
         );
+
+        mdbookkit = pkgs.callPackage ./nix/mdbookkit.nix { };
       in {
         packages.default = application;
 
@@ -198,14 +235,12 @@
           );
 
           # Regenerate the bindings from the pinned Ghostty headers and fail if
-          # they differ from the checked-in ones. GHOSTTY_INCLUDE_DIR is used
-          # instead of GHOSTTY_SOURCE_DIR so that the build script keeps linking
-          # the prebuilt library rather than building Ghostty from source.
+          # they differ from the checked-in ones. Use the pinned source headers
+          # with the installed library, without compiling Ghostty again.
           #
-          # The headers come from the flake input, but users build against
-          # the commit pinned in build.rs. Nothing else ties the two together,
-          # so check that they agree first; otherwise bumping only one of them
-          # would leave this check green while comparing the wrong headers.
+          # Cargo downloads releases, while Nix uses a source revision. Check
+          # both the revision and its header version so a bindings bump cannot
+          # leave Cargo downloading an older release with matching old hashes.
           bindings-fresh = craneCheckLib.mkCargoDerivation (
             commonArgs
             // {
@@ -215,6 +250,7 @@
               cargoArtifacts = null;
               pnameSuffix = "-bindings";
               GHOSTTY_INCLUDE_DIR = "${ghostty}/include";
+              GHOSTTY_LIB_DIR = "${pkgs.lib.getDev ghosttyLib}/lib";
               LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
               buildPhaseCargoCommand = ''
                 if ! grep -qF 'const GHOSTTY_COMMIT: &str = "${ghostty.rev}";' \
@@ -224,18 +260,29 @@
                   echo "Bump both to the same commit." >&2
                   exit 1
                 fi
-                # Not commonArgs.cargoExtraArgs: it also enables libghostty-vt
-                # features, which cargo rejects with only the -sys crate selected.
-                cargo run --locked --features libghostty-vt-sys/pkg-config -p libghostty-vt-sys \
-                  --features libghostty-vt-sys/bindgen-tool --bin gen-bindings
-                cargo fmt -p libghostty-vt-sys
-                if ! diff -u ${src}/crates/libghostty-vt-sys/src/bindings.rs \
-                  crates/libghostty-vt-sys/src/bindings.rs; then
-                  echo "error: crates/libghostty-vt-sys/src/bindings.rs is out of date." >&2
-                  echo "Regenerate it from the dev shell with:" >&2
-                  echo "  cargo run -p libghostty-vt-sys --features bindgen-tool --bin gen-bindings && cargo fmt -p libghostty-vt-sys" >&2
+                release_version=$(sed -n 's/^#define GHOSTTY_VT_VERSION "\([^"]*\)"$/\1/p' \
+                  ${ghostty}/include/ghostty/vt/version.h)
+                if [ -z "$release_version" ] || ! grep -qFx \
+                  "const GHOSTTY_VERSION: &str = \"$release_version\";" \
+                  crates/libghostty-vt-sys/build.rs; then
+                  echo "error: GHOSTTY_VERSION in build.rs must match the pinned Ghostty headers ($release_version)." >&2
+                  echo "Update the release version and download checksums together." >&2
                   exit 1
                 fi
+                # Not commonArgs.cargoExtraArgs: it also enables libghostty-vt
+                # features, which cargo rejects with only the -sys crate selected.
+                cargo run --locked -p libghostty-vt-sys \
+                  --features libghostty-vt-sys/bindgen-tool --bin gen-bindings
+                cargo fmt -p libghostty-vt-sys
+                for file in bindings.rs layouts.rs; do
+                  if ! diff -u ${src}/crates/libghostty-vt-sys/src/$file \
+                    crates/libghostty-vt-sys/src/$file; then
+                    echo "error: crates/libghostty-vt-sys/src/$file is out of date." >&2
+                    echo "Regenerate it from the dev shell with:" >&2
+                    echo "  cargo run -p libghostty-vt-sys --features bindgen-tool --bin gen-bindings && cargo fmt -p libghostty-vt-sys" >&2
+                    exit 1
+                  fi
+                done
               '';
               doInstallCargoArtifacts = false;
               installPhaseCommand = "touch $out";
@@ -276,6 +323,13 @@
             commonArgs
             // {
               inherit cargoArtifacts;
+              # The Apple release has no shared library. Build upstream's
+              # dylib only for this check, not for every static consumer.
+              buildInputs = map (input:
+                if input == ghosttyLib
+                then ghosttySourceLib
+                else input)
+              commonArgs.buildInputs;
               cargoExtraArgs = "${commonArgs.cargoExtraArgs} --features libghostty-vt-sys/link-dynamic";
               cargoTestExtraArgs = "--workspace --all-targets";
             }
@@ -286,10 +340,21 @@
           drv = miriCommand;
         };
 
+        devShells.book = craneLib.devShell {
+          packages = [
+            pkgs.mdbook
+            mdbookkit
+          ];
+        };
+
         devShells.default = craneLib.devShell {
+          # Native Cargo builds discover this library automatically through
+          # pkg-config; vendored cross-target builds use Zig from this shell.
+          buildInputs = [ghosttyLib];
           packages = [
             devToolchain
             zigPkg
+            pkgs.nodejs
             pkgs.clang
             pkgs.libclang
             pkgs.pkg-config
@@ -330,6 +395,12 @@
 
         devShells.miri = pkgs.mkShell {
           packages = [miriToolchain];
+        };
+
+        # Rust ships no wasm64 std; reuse the nightly toolchain with rust-src
+        # to build it with -Zbuild-std, without changing the native MSRV.
+        devShells.wasm64 = pkgs.mkShell {
+          packages = [miriToolchain zigPkg pkgs.nodejs];
         };
       }
     );

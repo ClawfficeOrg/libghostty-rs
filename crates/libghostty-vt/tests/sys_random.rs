@@ -4,55 +4,79 @@
 // These call into libghostty, which Miri cannot execute.
 #![cfg(not(miri))]
 
-use std::{
-    cell::RefCell,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use libghostty_vt::{
     Error, Terminal,
+    effect::{self, ClipboardMime, ClipboardReadError},
     paste::Options,
-    sys::set_secure_random_source,
-    terminal::{ClipboardMime, ClipboardReadError},
+    sys,
 };
 
 static CALLS: AtomicUsize = AtomicUsize::new(0);
 static ALWAYS_ZEROED: AtomicBool = AtomicBool::new(true);
 
-fn no_entropy(_: &mut [u8]) -> bool {
-    CALLS.fetch_add(1, Ordering::Relaxed);
-    false
+struct NoEntropy;
+
+impl sys::SecureRandomSource for NoEntropy {
+    fn fill(&self, _: &mut [u8]) -> bool {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        false
+    }
 }
 
 // Not a CSPRNG: only for checking that the registered source is used.
-fn counting(buf: &mut [u8]) -> bool {
-    let call = CALLS.fetch_add(1, Ordering::Relaxed);
-    if buf.iter().any(|&b| b != 0) {
-        ALWAYS_ZEROED.store(false, Ordering::Relaxed);
+struct Counting;
+
+impl sys::SecureRandomSource for Counting {
+    fn fill(&self, buf: &mut [u8]) -> bool {
+        let call = CALLS.fetch_add(1, Ordering::Relaxed);
+        if buf.iter().any(|&b| b != 0) {
+            ALWAYS_ZEROED.store(false, Ordering::Relaxed);
+        }
+        buf.fill(call as u8);
+        true
     }
-    buf.fill(call as u8);
-    true
 }
 
 /// Paste into a terminal whose program asked for Kitty paste events, which
 /// need entropy for their one-time password. Returns the result and output.
 fn paste_event() -> (Result<bool, Error>, Vec<u8>) {
-    let output = RefCell::new(Vec::new());
+    struct Handler {
+        output: Vec<u8>,
+    }
+    impl effect::OnPtyWrite for Handler {
+        fn on_pty_write<'t>(&mut self, _terminal: &'t Terminal<'_>, data: &'t [u8]) {
+            self.output.extend_from_slice(data);
+        }
+    }
+    // Without a clipboard-read handler the paste never reaches the
+    // paste-event path, so the entropy source would not be called.
+    impl effect::OnClipboardRead for Handler {
+        fn on_clipboard_read<'t>(
+            &mut self,
+            _terminal: &'t Terminal<'_>,
+            read: effect::ClipboardRead<'t>,
+        ) -> effect::Replied {
+            read.reply(Err(ClipboardReadError::Denied)).finish()
+        }
+    }
+
     let mut terminal = Terminal::new(80, 24).unwrap();
     terminal
-        .on_pty_write(|_term, bytes| output.borrow_mut().extend_from_slice(bytes))
+        .register_effects(Handler { output: vec![] })
         .unwrap()
-        // Without a clipboard-read handler the paste never reaches the
-        // paste-event path, so the entropy source would not be called.
-        .on_clipboard_read(|_term, request| {
-            request.reply(Err(ClipboardReadError::Denied), &[], false);
-        })
+        .with_on_pty_write()
+        .unwrap()
+        .with_on_clipboard_read()
         .unwrap();
     terminal.vt_write(b"\x1b[?5522h");
-    let mimes = [ClipboardMime::new("text/plain")];
+    let mimes = [ClipboardMime::new(b"text/plain")];
     let result = terminal.paste(Options::new(), &mimes, |_mime, _out| Ok(()));
+    let handler = terminal.effect_handler_mut::<Handler>().unwrap();
+    let output = std::mem::take(&mut handler.output);
     drop(terminal);
-    (result, output.into_inner())
+    (result, output)
 }
 
 #[test]
@@ -63,9 +87,7 @@ fn registered_source_replaces_the_platform_default() {
     assert!(platform.starts_with(b"\x1b]5522;type=read:status=OK:pw="));
 
     // A source without entropy fails the paste event and writes nothing.
-    // SAFETY: This is the only test in this binary, so nothing else uses
-    // libghostty concurrently.
-    unsafe { set_secure_random_source(Some(no_entropy)) }.unwrap();
+    sys::SECURE_RANDOM_SOURCE.install(&NoEntropy).unwrap();
     let (result, output) = paste_event();
     assert!(matches!(result, Err(Error::IoError)));
     assert!(output.is_empty());
@@ -74,8 +96,9 @@ fn registered_source_replaces_the_platform_default() {
     // A working source is used for the password, and always gets a zeroed
     // buffer.
     CALLS.store(0, Ordering::Relaxed);
-    // SAFETY: Ditto
-    unsafe { set_secure_random_source(Some(counting)) }.unwrap();
+    // SAFETY: Everything is singlethreaded and nothing is currently
+    // calling the random source.
+    unsafe { sys::SECURE_RANDOM_SOURCE.install_unsafe(&Counting) }.unwrap();
     let (result, first) = paste_event();
     assert!(result.unwrap());
     assert!(CALLS.load(Ordering::Relaxed) > 0);
@@ -85,7 +108,7 @@ fn registered_source_replaces_the_platform_default() {
 
     // Clearing the source restores the platform default.
     // SAFETY: Ditto
-    unsafe { set_secure_random_source(None) }.unwrap();
+    unsafe { sys::SECURE_RANDOM_SOURCE.uninstall() }.unwrap();
     CALLS.store(0, Ordering::Relaxed);
     let (result, _) = paste_event();
     assert!(result.unwrap());

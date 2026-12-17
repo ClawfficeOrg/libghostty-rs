@@ -9,15 +9,16 @@ rust-version.workspace = true
 
 [features]
 default = ["kitty-graphics"]
-allocator_api = ["dep:allocator-api2"]
+allocator_api = ["dep:rustversion"]
 kitty-graphics = ["libghostty-vt-sys/kitty-graphics"]
 png = ["dep:png"]
 log = ["dep:log"]
 link-dynamic = ["libghostty-vt-sys/link-dynamic"]
+vendored = ["libghostty-vt-sys/vendored"]
 tracing = ["dep:tracing"]
 
 [dependencies]
-allocator-api2 = { version = "0.4.0", optional = true }
+rustversion = { version = "1.0", optional = true }
 bitflags = "2.11.0"
 libghostty-vt-sys.workspace = true
 int-enum = "1.2.0"
@@ -30,3 +31,5 @@ libghostty-vt-sys.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
+
+[lints]

@@ -4,21 +4,13 @@ use std::{convert::Into, marker::PhantomData, mem::MaybeUninit};
 
 use crate::{
     alloc::{Allocator, Object},
+    color::Rgb,
     error::{Error, Result, from_optional_result, from_optional_result_uninit, from_result},
     ffi,
     screen::{Cell, Row},
-    style::{RgbColor, Style},
-    terminal::Terminal,
+    style::Style,
+    terminal::{CursorStyle, Terminal},
 };
-
-pub use ffi::RenderStateRowSelection as RowSelection;
-
-/// A number of rows above and below the viewport.
-///
-/// This is used both to [request](RenderState::set_overscan) overscan and to
-/// [report](Snapshot::overscan) how many rows an update captured. See
-/// [Overscan](RenderState#overscan) for how the extra rows are used.
-pub use ffi::RenderStateOverscan as Overscan;
 
 /// Represents the state required to render a visible screen (a viewport) of
 /// a terminal instance.
@@ -761,14 +753,17 @@ impl<'alloc> RenderState<'alloc> {
 
     /// Create a new render state instance with a custom allocator.
     ///
-    /// See the [crate-level documentation](crate#memory-management-and-lifetimes)
-    /// regarding custom memory management and lifetimes.
-    pub fn new_with_alloc<'ctx: 'alloc>(alloc: &'alloc Allocator<'ctx>) -> Result<Self> {
+    /// See [Memory] regarding custom memory management and lifetimes.
+    ///
+    #[doc = crate::book_ref!("Memory", "memory")]
+    pub fn new_in<'ctx: 'alloc>(alloc: &'alloc Allocator<'ctx>) -> Result<Self> {
         // SAFETY: Borrow checking should forbid invalid allocators
         unsafe { Self::new_inner(alloc.to_raw()) }
     }
 
     unsafe fn new_inner(alloc: *const ffi::Allocator) -> Result<Self> {
+        crate::sys::GATE.freeze();
+
         let mut raw: ffi::RenderState = std::ptr::null_mut();
         let result = unsafe { ffi::ghostty_render_state_new(alloc, &raw mut raw) };
         from_result(result)?;
@@ -785,10 +780,9 @@ impl<'alloc> RenderState<'alloc> {
     ///
     /// Returns `Err(Error::OutOfMemory)` if updating the state requires
     /// allocation and that allocation fails.
-    pub fn update<'cb>(
-        &mut self,
-        terminal: &Terminal<'alloc, 'cb>,
-    ) -> Result<Snapshot<'alloc, '_>> {
+    pub fn update(&mut self, terminal: &Terminal<'_>) -> Result<Snapshot<'alloc, '_>> {
+        crate::sys::GATE.freeze();
+
         let result =
             unsafe { ffi::ghostty_render_state_update(self.0.as_raw(), terminal.inner.as_raw()) };
         from_result(result)?;
@@ -814,10 +808,9 @@ impl<'alloc> RenderState<'alloc> {
     ///
     /// This consumes terminal and screen dirty state in the same way as the
     /// internal render state update path.
-    pub fn begin_update<'cb>(
-        &mut self,
-        terminal: &Terminal<'alloc, 'cb>,
-    ) -> Result<Update<'alloc, '_>> {
+    pub fn begin_update(&mut self, terminal: &Terminal<'_>) -> Result<Update<'alloc, '_>> {
+        crate::sys::GATE.freeze();
+
         let result = unsafe {
             ffi::ghostty_render_state_begin_update(self.0.as_raw(), terminal.inner.as_raw())
         };
@@ -826,6 +819,8 @@ impl<'alloc> RenderState<'alloc> {
     }
 
     fn get<T>(&self, tag: ffi::RenderStateData::Type) -> Result<T> {
+        crate::sys::GATE.freeze();
+
         let mut value = MaybeUninit::<T>::zeroed();
         let result = unsafe {
             ffi::ghostty_render_state_get(self.0.as_raw(), tag, value.as_mut_ptr().cast())
@@ -837,6 +832,8 @@ impl<'alloc> RenderState<'alloc> {
     }
 
     fn set<T>(&self, tag: ffi::RenderStateOption::Type, value: &T) -> Result<()> {
+        crate::sys::GATE.freeze();
+
         let result = unsafe {
             ffi::ghostty_render_state_set(self.0.as_raw(), tag, std::ptr::from_ref(value).cast())
         };
@@ -850,6 +847,10 @@ impl<'alloc> RenderState<'alloc> {
     /// it is changed. Both sides are zero by default, which captures only the
     /// viewport. Expect a full redraw on the update after a change.
     pub fn set_overscan(&mut self, request: Overscan) -> Result<&mut Self> {
+        let request = ffi::RenderStateOverscan {
+            above: request.above,
+            below: request.below,
+        };
         self.set(ffi::RenderStateOption::OVERSCAN, &request)?;
         Ok(self)
     }
@@ -859,12 +860,17 @@ impl<'alloc> RenderState<'alloc> {
     /// The next update uses this request. Both sides are zero if it was never
     /// set.
     pub fn overscan_request(&self) -> Result<Overscan> {
-        self.get(ffi::RenderStateData::OVERSCAN_REQUEST)
+        self.get::<ffi::RenderStateOverscan>(ffi::RenderStateData::OVERSCAN_REQUEST)
+            .map(|v| Overscan {
+                above: v.above,
+                below: v.below,
+            })
     }
 }
 
 impl Drop for RenderState<'_> {
     fn drop(&mut self) {
+        crate::sys::GATE.freeze();
         unsafe { ffi::ghostty_render_state_free(self.0.as_raw()) }
     }
 }
@@ -879,6 +885,7 @@ impl<'alloc, 's> Update<'alloc, 's> {
         let Some(state) = self.state.take() else {
             return Err(Error::InvalidValue);
         };
+        crate::sys::GATE.freeze();
         let result = unsafe { ffi::ghostty_render_state_end_update(state.0.as_raw()) };
         from_result(result)?;
         Ok(Snapshot(state))
@@ -888,6 +895,7 @@ impl<'alloc, 's> Update<'alloc, 's> {
 impl Drop for Update<'_, '_> {
     fn drop(&mut self) {
         if let Some(state) = self.state.take() {
+            crate::sys::GATE.freeze();
             let _ = unsafe { ffi::ghostty_render_state_end_update(state.0.as_raw()) };
         }
     }
@@ -905,7 +913,7 @@ impl Snapshot<'_, '_> {
     /// Get the current dirty state.
     pub fn dirty(&self) -> Result<Dirty> {
         self.get::<ffi::RenderStateDirty::Type>(ffi::RenderStateData::DIRTY)
-            .and_then(|v| v.try_into().map_err(|_| Error::InvalidValue))
+            .and_then(|v| v.try_into().map_err(|_| Error::Unsupported))
     }
 
     /// Get the viewport width.
@@ -928,11 +936,15 @@ impl Snapshot<'_, '_> {
     /// of the scrollback, and `below` is zero while the viewport is scrolled
     /// to the bottom.
     pub fn overscan(&self) -> Result<Overscan> {
-        self.get(ffi::RenderStateData::OVERSCAN)
+        self.get::<ffi::RenderStateOverscan>(ffi::RenderStateData::OVERSCAN)
+            .map(|v| Overscan {
+                above: v.above,
+                below: v.below,
+            })
     }
 
     /// Get the cursor color that may have been explicitly set by the terminal state.
-    pub fn cursor_color(&self) -> Result<Option<RgbColor>> {
+    pub fn cursor_color(&self) -> Result<Option<Rgb>> {
         let has_value = self.get(ffi::RenderStateData::COLOR_CURSOR_HAS_VALUE)?;
         if has_value {
             let color = self.get(ffi::RenderStateData::COLOR_CURSOR)?;
@@ -958,11 +970,9 @@ impl Snapshot<'_, '_> {
     }
 
     /// Get the visual style of the cursor.
-    pub fn cursor_visual_style(&self) -> Result<CursorVisualStyle> {
-        self.get::<ffi::RenderStateCursorVisualStyle::Type>(
-            ffi::RenderStateData::CURSOR_VISUAL_STYLE,
-        )
-        .and_then(|v| v.try_into().map_err(|_| Error::InvalidValue))
+    pub fn cursor_visual_style(&self) -> Result<CursorStyle> {
+        self.get::<ffi::CursorStyle::Type>(ffi::RenderStateData::CURSOR_VISUAL_STYLE)
+            .and_then(|v| v.try_into().map_err(|_| Error::Unsupported))
     }
 
     /// Get the relative position of the cursor and other information
@@ -984,6 +994,7 @@ impl Snapshot<'_, '_> {
     /// This is equivalent to the individual `cursor_*` getters, but needs a
     /// single query instead of one per property.
     pub fn cursor(&self) -> Result<Cursor> {
+        crate::sys::GATE.freeze();
         let mut raw = ffi::sized!(ffi::RenderStateCursor);
         from_result(unsafe {
             ffi::ghostty_render_state_get(
@@ -1008,7 +1019,7 @@ impl Snapshot<'_, '_> {
             visual_style: raw
                 .visual_style
                 .try_into()
-                .map_err(|_| Error::InvalidValue)?,
+                .map_err(|_| Error::Unsupported)?,
         })
     }
 
@@ -1021,11 +1032,13 @@ impl Snapshot<'_, '_> {
     /// consumers should use [`Self::set_dirty`] and [`RowIteration::set_dirty`]
     /// instead.
     pub fn clean(&self) -> Result<()> {
+        crate::sys::GATE.freeze();
         from_result(unsafe { ffi::ghostty_render_state_clean(self.0.0.as_raw()) })
     }
 
     /// Get the current color information from a render state.
     pub fn colors(&self) -> Result<Colors> {
+        crate::sys::GATE.freeze();
         let mut colors = ffi::sized!(ffi::RenderStateColors);
         let result = unsafe {
             ffi::ghostty_render_state_get(
@@ -1085,14 +1098,16 @@ impl<'alloc> RowIterator<'alloc> {
 
     /// Create a new cell iterator instance with a custom allocator.
     ///
-    /// See the [crate-level documentation](crate#memory-management-and-lifetimes)
-    /// regarding custom memory management and lifetimes.
-    pub fn new_with_alloc<'ctx: 'alloc>(alloc: &'alloc Allocator<'ctx>) -> Result<Self> {
+    /// See [Memory] regarding custom memory management and lifetimes.
+    ///
+    #[doc = crate::book_ref!("Memory", "memory")]
+    pub fn new_in<'ctx: 'alloc>(alloc: &'alloc Allocator<'ctx>) -> Result<Self> {
         // SAFETY: Borrow checking should forbid invalid allocators
         unsafe { Self::new_inner(alloc.to_raw()) }
     }
 
     unsafe fn new_inner(alloc: *const ffi::Allocator) -> Result<Self> {
+        crate::sys::GATE.freeze();
         let mut raw: ffi::RenderStateRowIterator = std::ptr::null_mut();
         let result = unsafe { ffi::ghostty_render_state_row_iterator_new(alloc, &raw mut raw) };
         from_result(result)?;
@@ -1118,6 +1133,7 @@ impl<'alloc> RowIterator<'alloc> {
         &'s mut self,
         snapshot: &'s Snapshot<'alloc, '_>,
     ) -> Result<RowIteration<'alloc, 's>> {
+        crate::sys::GATE.freeze();
         let result = unsafe {
             ffi::ghostty_render_state_get(
                 snapshot.0.0.as_raw(),
@@ -1136,6 +1152,7 @@ impl<'alloc> RowIterator<'alloc> {
 
 impl Drop for RowIterator<'_> {
     fn drop(&mut self) {
+        crate::sys::GATE.freeze();
         unsafe { ffi::ghostty_render_state_row_iterator_free(self.0.as_raw()) }
     }
 }
@@ -1195,6 +1212,7 @@ impl RowIteration<'_, '_> {
     /// y. With overscan, it counts from the highest captured row, so use
     /// [`Self::viewport_y`] to place the row.
     pub fn next_dirty(&mut self) -> Option<(u16, &Self)> {
+        crate::sys::GATE.freeze();
         let mut y = 0;
         // The receiver is evaluated before the arguments, so `y` is read only
         // after libghostty has written it.
@@ -1213,6 +1231,7 @@ impl RowIteration<'_, '_> {
         reason = "lending `next` cannot implement trait"
     )]
     pub fn next(&mut self) -> Option<&Self> {
+        crate::sys::GATE.freeze();
         if unsafe { ffi::ghostty_render_state_row_iterator_next(self.iter.0.as_raw()) } {
             Some(self)
         } else {
@@ -1223,6 +1242,7 @@ impl RowIteration<'_, '_> {
     fn get<T>(&self, tag: ffi::RenderStateRowData::Type) -> Result<T> {
         let mut value = MaybeUninit::<T>::zeroed();
         let result = unsafe {
+            crate::sys::GATE.freeze();
             ffi::ghostty_render_state_row_get(self.iter.0.as_raw(), tag, value.as_mut_ptr().cast())
         };
         // Since we manually model every possible query, this should never fail.
@@ -1233,6 +1253,7 @@ impl RowIteration<'_, '_> {
 
     fn set<T>(&self, tag: ffi::RenderStateRowOption::Type, value: &T) -> Result<()> {
         let result = unsafe {
+            crate::sys::GATE.freeze();
             ffi::ghostty_render_state_row_set(
                 self.iter.0.as_raw(),
                 tag,
@@ -1277,8 +1298,9 @@ impl RowIteration<'_, '_> {
 
     /// Row-local selected cell range.
     pub fn selection(&self) -> Result<Option<RowSelection>> {
-        let mut value = ffi::sized!(RowSelection);
+        let mut value = ffi::sized!(ffi::RenderStateRowSelection);
         let result = unsafe {
+            crate::sys::GATE.freeze();
             ffi::ghostty_render_state_row_get(
                 self.iter.0.as_raw(),
                 ffi::RenderStateRowData::SELECTION,
@@ -1287,7 +1309,11 @@ impl RowIteration<'_, '_> {
         };
         // Since we manually model every possible query, this should never fail.
         // SAFETY: Value should be initialized after successful call.
-        from_optional_result(result, value)
+        match from_optional_result(result, value) {
+            Ok(Some(s)) => RowSelection::from_raw(s).map(Some),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -1300,15 +1326,17 @@ impl<'alloc> CellIterator<'alloc> {
 
     /// Create a new cell iterator instance with a custom allocator.
     ///
-    /// See the [crate-level documentation](crate#memory-management-and-lifetimes)
-    /// regarding custom memory management and lifetimes.
-    pub fn new_with_alloc<'ctx: 'alloc>(alloc: &'alloc Allocator<'ctx>) -> Result<Self> {
+    /// See [Memory] regarding custom memory management and lifetimes.
+    ///
+    #[doc = crate::book_ref!("Memory", "memory")]
+    pub fn new_in<'ctx: 'alloc>(alloc: &'alloc Allocator<'ctx>) -> Result<Self> {
         // SAFETY: Borrow checking should forbid invalid allocators
         unsafe { Self::new_inner(alloc.to_raw()) }
     }
 
     unsafe fn new_inner(alloc: *const ffi::Allocator) -> Result<Self> {
         let mut raw: ffi::RenderStateRowCells = std::ptr::null_mut();
+        crate::sys::GATE.freeze();
         let result = unsafe { ffi::ghostty_render_state_row_cells_new(alloc, &raw mut raw) };
         from_result(result)?;
         Ok(Self(Object::new(raw)?))
@@ -1340,6 +1368,7 @@ impl<'alloc> CellIterator<'alloc> {
         row: &'s RowIteration<'alloc, '_>,
     ) -> Result<CellIteration<'alloc, 's>> {
         let result = unsafe {
+            crate::sys::GATE.freeze();
             ffi::ghostty_render_state_row_get(
                 row.iter.0.as_raw(),
                 ffi::RenderStateRowData::CELLS,
@@ -1357,6 +1386,7 @@ impl<'alloc> CellIterator<'alloc> {
 
 impl Drop for CellIterator<'_> {
     fn drop(&mut self) {
+        crate::sys::GATE.freeze();
         unsafe { ffi::ghostty_render_state_row_cells_free(self.0.as_raw()) }
     }
 }
@@ -1371,6 +1401,7 @@ impl CellIteration<'_, '_> {
         reason = "lending `next` cannot implement trait"
     )]
     pub fn next(&mut self) -> Option<&Self> {
+        crate::sys::GATE.freeze();
         if unsafe { ffi::ghostty_render_state_row_cells_next(self.iter.0.as_raw()) } {
             Some(self)
         } else {
@@ -1383,22 +1414,31 @@ impl CellIteration<'_, '_> {
     /// Positions the iteration at the given x (column) index so that
     /// subsequent reads return data for that cell.
     pub fn select(&mut self, x: u16) -> Result<()> {
+        crate::sys::GATE.freeze();
         let result = unsafe { ffi::ghostty_render_state_row_cells_select(self.iter.0.as_raw(), x) };
         from_result(result)
     }
 
     fn get<T>(&self, tag: ffi::RenderStateRowCellsData::Type) -> Result<T> {
+        match self.get_optional(tag) {
+            Ok(Some(v)) => Ok(v),
+            // This should never happen.
+            Ok(None) => Err(Error::InvalidValue),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn get_optional<T>(&self, tag: ffi::RenderStateRowCellsData::Type) -> Result<Option<T>> {
         let mut value = MaybeUninit::<T>::zeroed();
         let result = unsafe {
+            crate::sys::GATE.freeze();
             ffi::ghostty_render_state_row_cells_get(
                 self.iter.0.as_raw(),
                 tag,
                 value.as_mut_ptr().cast(),
             )
         };
-        from_result(result)?;
-        // SAFETY: Value should be initialized after successful call.
-        Ok(unsafe { value.assume_init() })
+        from_optional_result_uninit(result, value)
     }
 
     /// The raw cell value.
@@ -1408,8 +1448,9 @@ impl CellIteration<'_, '_> {
 
     /// The style for the current cell.
     pub fn style(&self) -> Result<Style> {
-        let mut value = ffi::sized!(ffi::Style);
+        let mut value = ffi::Style::default();
         let result = unsafe {
+            crate::sys::GATE.freeze();
             ffi::ghostty_render_state_row_cells_get(
                 self.iter.0.as_raw(),
                 ffi::RenderStateRowCellsData::STYLE,
@@ -1428,13 +1469,9 @@ impl CellIteration<'_, '_> {
     /// Returns `None` if the cell has no explicit foreground color, in which
     /// case the caller should use whatever default foreground color it want
     /// (e.g. the terminal foreground).
-    pub fn fg_color(&self) -> Result<Option<RgbColor>> {
-        let res = self.get::<ffi::ColorRgb>(ffi::RenderStateRowCellsData::FG_COLOR);
-        match res {
-            Ok(o) => Ok(Some(o.into())),
-            Err(Error::InvalidValue) => Ok(None),
-            Err(e) => Err(e),
-        }
+    pub fn fg_color(&self) -> Result<Option<Rgb>> {
+        let color = self.get_optional::<ffi::ColorRgb>(ffi::RenderStateRowCellsData::FG_COLOR)?;
+        Ok(color.map(std::convert::Into::into))
     }
 
     /// The resolved background color of the cell.
@@ -1446,13 +1483,9 @@ impl CellIteration<'_, '_> {
     /// Returns `None` if the cell has no background color, in which case the
     /// caller should use whatever default background color it wants
     /// (e.g. the terminal background).
-    pub fn bg_color(&self) -> Result<Option<RgbColor>> {
-        let res = self.get::<ffi::ColorRgb>(ffi::RenderStateRowCellsData::BG_COLOR);
-        match res {
-            Ok(o) => Ok(Some(o.into())),
-            Err(Error::InvalidValue) => Ok(None),
-            Err(e) => Err(e),
-        }
+    pub fn bg_color(&self) -> Result<Option<Rgb>> {
+        let color = self.get_optional::<ffi::ColorRgb>(ffi::RenderStateRowCellsData::BG_COLOR)?;
+        Ok(color.map(std::convert::Into::into))
     }
 
     /// Get the grapheme codepoints.
@@ -1479,28 +1512,26 @@ impl CellIteration<'_, '_> {
     ///
     /// If the buffer is too small, the function returns
     /// `Err(Error::OutOfSpace { required })` where `required` is the
-    /// required number of codepoints, and `buf` is left unchanged. The
+    /// required number of codepoints, and `buf` contains the first codepoints. The
     /// caller can then retry with a sufficiently sized buffer.
     pub fn graphemes_buf(&self, buf: &mut [char]) -> Result<()> {
-        // Upstream takes no buffer length and writes unchecked, so the size
-        // check has to happen here: without it a short buffer from safe code
-        // would be an out-of-bounds write.
-        let required = self.graphemes_len()? as usize;
-        if buf.len() < required {
-            return Err(Error::OutOfSpace { required });
-        }
-        // SAFETY: GRAPHEMES_BUF writes exactly `graphemes_len` elements for
-        // the current cell, and we just checked `buf` holds at least that
-        // many, so every write stays in bounds. Nothing between the length
-        // query and this call can move the iterator, since we hold `&self`.
+        let mut buffer = ffi::CodepointBuffer {
+            ptr: buf.as_mut_ptr().cast(),
+            cap: buf.len(),
+            len: 0,
+        };
+        // SAFETY: The buffer describes writable chars. The terminal's
+        // grapheme codepoints are Unicode scalar values, and upstream
+        // writes at most `cap` elements, including on OUT_OF_SPACE.
         let result = unsafe {
+            crate::sys::GATE.freeze();
             ffi::ghostty_render_state_row_cells_get(
                 self.iter.0.as_raw(),
                 ffi::RenderStateRowCellsData::GRAPHEMES_BUF,
-                buf.as_mut_ptr().cast(),
+                (&raw mut buffer).cast(),
             )
         };
-        from_result(result)
+        crate::error::from_result_with_len(result, buffer.len).map(|_| ())
     }
 
     /// Replace the contents of `buf` with the current cell's full grapheme
@@ -1529,6 +1560,7 @@ impl CellIteration<'_, '_> {
                 len: 0,
             };
             let result = unsafe {
+                crate::sys::GATE.freeze();
                 ffi::ghostty_render_state_row_cells_get(
                     self.iter.0.as_raw(),
                     ffi::RenderStateRowCellsData::GRAPHEMES_UTF8,
@@ -1583,15 +1615,17 @@ impl<'alloc> ImageIterator<'alloc> {
 
     /// Create a new image iterator instance with a custom allocator.
     ///
-    /// See the [crate-level documentation](crate#memory-management-and-lifetimes)
-    /// regarding custom memory management and lifetimes.
-    pub fn new_with_alloc<'ctx: 'alloc>(alloc: &'alloc Allocator<'ctx>) -> Result<Self> {
+    /// See [Memory] regarding custom memory management and lifetimes.
+    ///
+    #[doc = crate::book_ref!("Memory", "memory")]
+    pub fn new_in<'ctx: 'alloc>(alloc: &'alloc Allocator<'ctx>) -> Result<Self> {
         // SAFETY: Borrow checking should forbid invalid allocators
         unsafe { Self::new_inner(alloc.to_raw()) }
     }
 
     unsafe fn new_inner(alloc: *const ffi::Allocator) -> Result<Self> {
         let mut raw: ffi::RenderStateImageIterator = std::ptr::null_mut();
+        crate::sys::GATE.freeze();
         let result = unsafe { ffi::ghostty_render_state_image_iterator_new(alloc, &raw mut raw) };
         from_result(result)?;
         Ok(Self(Object::new(raw)?))
@@ -1623,6 +1657,7 @@ impl<'alloc> ImageIterator<'alloc> {
         // Unlike most data keys, `out` points to an existing iterator handle,
         // which libghostty refills in place.
         let result = unsafe {
+            crate::sys::GATE.freeze();
             ffi::ghostty_render_state_get(
                 snapshot.0.0.as_raw(),
                 ffi::RenderStateData::IMAGE_ITERATOR,
@@ -1640,16 +1675,15 @@ impl<'alloc> ImageIterator<'alloc> {
 
 impl Drop for ImageIterator<'_> {
     fn drop(&mut self) {
+        crate::sys::GATE.freeze();
         unsafe { ffi::ghostty_render_state_image_iterator_free(self.0.as_raw()) }
     }
 }
 
-// `ghostty_render_state_image_get_multi` is deliberately not wrapped, like
-// every other `*_get_multi` in this crate. It is the same as calling
-// `ghostty_render_state_image_get` once per key and only saves calls, and
-// each of those calls is a cheap direct FFI call from Rust. A safe wrapper
-// over its type-erased `void**` out-parameters would just duplicate the typed
-// getters below.
+// `ghostty_render_state_image_get_multi` is not wrapped. Unlike the per-cell
+// hot path covered by `Cell::get_multi`, image placements have no demonstrated
+// need for batching. Keep their typed getters rather than duplicating them
+// in a batch wrapper.
 impl ImageIteration<'_, '_> {
     /// Move an image iteration to the next image placement.
     ///
@@ -1674,6 +1708,7 @@ impl ImageIteration<'_, '_> {
         reason = "lending `next` cannot implement trait"
     )]
     pub fn next(&mut self) -> Option<&Self> {
+        crate::sys::GATE.freeze();
         if unsafe { ffi::ghostty_render_state_image_iterator_next(self.iter.0.as_raw()) } {
             Some(self)
         } else {
@@ -1684,6 +1719,7 @@ impl ImageIteration<'_, '_> {
     fn get<T>(&self, tag: ffi::RenderStateImageData::Type) -> Result<T> {
         let mut value = MaybeUninit::<T>::zeroed();
         let result = unsafe {
+            crate::sys::GATE.freeze();
             ffi::ghostty_render_state_image_get(
                 self.iter.0.as_raw(),
                 tag,
@@ -1703,6 +1739,7 @@ impl ImageIteration<'_, '_> {
     fn get_optional<T>(&self, tag: ffi::RenderStateImageData::Type) -> Result<Option<T>> {
         let mut value = MaybeUninit::<T>::zeroed();
         let result = unsafe {
+            crate::sys::GATE.freeze();
             ffi::ghostty_render_state_image_get(
                 self.iter.0.as_raw(),
                 tag,
@@ -1719,7 +1756,7 @@ impl ImageIteration<'_, '_> {
     /// yet gives [`Error::InvalidValue`].
     pub fn protocol(&self) -> Result<ImageProtocol> {
         self.get::<ffi::ImageProtocol::Type>(ffi::RenderStateImageData::PROTOCOL)
-            .and_then(|v| v.try_into().map_err(|_| Error::InvalidValue))
+            .and_then(|v| v.try_into().map_err(|_| Error::Unsupported))
     }
 
     /// The ID of the image to draw.
@@ -1740,16 +1777,7 @@ impl ImageIteration<'_, '_> {
     /// The generation of the image's contents.
     ///
     /// It changes whenever the image's pixels change, including when an
-    // Only link to the `kitty` wrappers when the `kitty-graphics` feature
-    // provides them. Otherwise the link would be broken.
-    #[cfg_attr(
-        feature = "kitty-graphics",
-        doc = "[animation](crate::kitty::graphics#animation) moves to a new frame. Use it as part of your texture cache"
-    )]
-    #[cfg_attr(
-        not(feature = "kitty-graphics"),
-        doc = "animation moves to a new frame. Use it as part of your texture cache"
-    )]
+    /// animation moves to a new frame. Use it as part of your texture cache
     /// key, with the [protocol](Self::protocol) and [image ID](Self::image_id):
     /// if it matches the texture you have, you don't need to read the pixels
     /// again. For Kitty graphics, this is the same value as
@@ -1769,8 +1797,8 @@ impl ImageIteration<'_, '_> {
 
     /// The layer to draw the image in.
     pub fn layer(&self) -> Result<ImageLayer> {
-        self.get::<ffi::RenderStateImageLayer::Type>(ffi::RenderStateImageData::LAYER)
-            .and_then(|v| v.try_into().map_err(|_| Error::InvalidValue))
+        self.get::<ffi::ImageLayer::Type>(ffi::RenderStateImageData::LAYER)
+            .and_then(|v| v.try_into().map_err(|_| Error::Unsupported))
     }
 
     /// The z-index, which orders images within a [layer](Self::layer).
@@ -1894,7 +1922,7 @@ impl ImageIteration<'_, '_> {
         self.get_optional::<ffi::RenderStateKittyPlacementKind::Type>(
             ffi::RenderStateImageData::KITTY_KIND,
         )?
-        .map(|v| v.try_into().map_err(|_| Error::InvalidValue))
+        .map(|v| v.try_into().map_err(|_| Error::Unsupported))
         .transpose()
     }
 }
@@ -1926,7 +1954,7 @@ pub struct Cursor {
     /// Whether the cursor is at a password input field.
     pub password_input: bool,
     /// The visual style of the cursor.
-    pub visual_style: CursorVisualStyle,
+    pub visual_style: CursorStyle,
 }
 
 /// The [identity](RenderState#row-identity) of a row across render state
@@ -1942,13 +1970,13 @@ pub struct RowId([u64; 2]);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Colors {
     /// The default/current background color for the render state.
-    pub background: RgbColor,
+    pub background: Rgb,
     /// The default/current foreground color for the render state.
-    pub foreground: RgbColor,
+    pub foreground: Rgb,
     /// The cursor color which may be explicitly set by terminal state.
-    pub cursor: Option<RgbColor>,
+    pub cursor: Option<Rgb>,
     /// The active 256-color palette for this render state.
-    pub palette: [RgbColor; 256],
+    pub palette: [Rgb; 256],
 }
 
 /// Dirty state of a render state after update.
@@ -1961,21 +1989,6 @@ pub enum Dirty {
     Partial = ffi::RenderStateDirty::PARTIAL,
     /// Global state changed; renderer should redraw everything.
     Full = ffi::RenderStateDirty::FULL,
-}
-
-/// Visual style of the cursor.
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, int_enum::IntEnum)]
-#[non_exhaustive]
-pub enum CursorVisualStyle {
-    /// Bar cursor (DECSCUSR 5, 6).
-    Bar = ffi::RenderStateCursorVisualStyle::BAR,
-    /// Block cursor (DECSCUSR 1, 2).
-    Block = ffi::RenderStateCursorVisualStyle::BLOCK,
-    /// Underline cursor (DECSCUSR 3, 4).
-    Underline = ffi::RenderStateCursorVisualStyle::UNDERLINE,
-    /// Hollow block cursor.
-    BlockHollow = ffi::RenderStateCursorVisualStyle::BLOCK_HOLLOW,
 }
 
 /// The image protocols that a terminal supports.
@@ -2012,11 +2025,52 @@ pub enum ImageProtocol {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, int_enum::IntEnum)]
 pub enum ImageLayer {
     /// Below the cell background colors.
-    BelowBackground = ffi::RenderStateImageLayer::BELOW_BACKGROUND,
+    BelowBackground = ffi::ImageLayer::BELOW_BACKGROUND,
     /// Above the cell background colors and below the text.
-    BelowText = ffi::RenderStateImageLayer::BELOW_TEXT,
+    BelowText = ffi::ImageLayer::BELOW_TEXT,
     /// Above the text.
-    AboveText = ffi::RenderStateImageLayer::ABOVE_TEXT,
+    AboveText = ffi::ImageLayer::ABOVE_TEXT,
+}
+
+/// Row-local selection range.
+///
+/// Querying [`RowIteration::selection`] returns `None` if the current row
+/// does not intersect the current selection.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct RowSelection {
+    /// Start column of the row-local selection range, inclusive.
+    pub start_x: u16,
+    /// End column of the row-local selection range, inclusive.
+    pub end_x: u16,
+}
+
+impl RowSelection {
+    fn from_raw(raw: ffi::RenderStateRowSelection) -> Result<Self> {
+        let minimum_size =
+            std::mem::offset_of!(ffi::RenderStateRowSelection, end_x) + std::mem::size_of::<u16>();
+        if raw.size < minimum_size {
+            return Err(Error::InvalidValue);
+        }
+
+        Ok(Self {
+            start_x: raw.start_x,
+            end_x: raw.end_x,
+        })
+    }
+}
+
+/// A number of rows above and below the viewport.
+///
+/// This is used both to [request](RenderState::set_overscan) overscan and to
+/// [report](Snapshot::overscan) how many rows an update captured. See
+/// [Overscan](RenderState#overscan) for how the extra rows are used.
+#[derive(Debug, Clone, Copy)]
+pub struct Overscan {
+    /// Rows above the top of the viewport.
+    pub above: u16,
+    /// Rows below the bottom of the viewport.
+    pub below: u16,
 }
 
 /// The kinds of Kitty graphics placements in a render state's image list.
@@ -2123,7 +2177,7 @@ mod tests {
         let cursor = snapshot.cursor().unwrap();
         assert_eq!(cursor, cursor_from_getters(&snapshot));
         assert!(!cursor.visible);
-        assert_eq!(cursor.visual_style, CursorVisualStyle::Bar);
+        assert_eq!(cursor.visual_style, CursorStyle::Bar);
         assert_eq!(
             cursor.viewport,
             Some(CursorViewport {
@@ -2135,7 +2189,9 @@ mod tests {
 
         // Scrolling the cursor out of the viewport leaves no position.
         terminal.vt_write(b"\r\n\r\n\r\n");
-        terminal.scroll_viewport(crate::terminal::ScrollViewport::Top);
+        terminal
+            .scroll_viewport(crate::terminal::ScrollViewport::Top)
+            .unwrap();
         let snapshot = state.update(&terminal).unwrap();
         let cursor = snapshot.cursor().unwrap();
         assert_eq!(cursor, cursor_from_getters(&snapshot));
@@ -2242,7 +2298,9 @@ mod tests {
         );
 
         // At the top, there is nothing above it.
-        terminal.scroll_viewport(crate::terminal::ScrollViewport::Top);
+        terminal
+            .scroll_viewport(crate::terminal::ScrollViewport::Top)
+            .unwrap();
         let snapshot = state.update(&terminal).unwrap();
         assert_eq!(sides(snapshot.overscan().unwrap()), (0, 1));
         assert_eq!(
@@ -2282,7 +2340,9 @@ mod tests {
         );
 
         // Scrolling up by one moves each row one position down, keeping its id.
-        terminal.scroll_viewport(crate::terminal::ScrollViewport::Delta(-1));
+        terminal
+            .scroll_viewport(crate::terminal::ScrollViewport::Delta(-1))
+            .unwrap();
         let after = row_ids(&mut rows, &state.update(&terminal).unwrap());
         assert_eq!(after[1..], before[..2]);
         assert!(!before.contains(&after[0]));
@@ -2318,12 +2378,136 @@ mod tests {
         let second_row = iteration.next().unwrap().cells_raw().unwrap();
         let first_row: Vec<_> = first_row.collect();
         assert_eq!(first_row, expected);
-        let codepoints =
-            |cells: &[Cell]| -> Vec<u32> { cells.iter().map(|c| c.codepoint().unwrap()).collect() };
-        assert_eq!(codepoints(&first_row), [0x61, 0x62, 0, 0]);
+        let codepoints = |cells: &[Cell]| -> Vec<char> {
+            cells.iter().map(|c| c.codepoint().unwrap()).collect()
+        };
+        assert_eq!(codepoints(&first_row), ['a', 'b', '\0', '\0']);
         assert_eq!(
             codepoints(&second_row.collect::<Vec<_>>()),
-            [0x63, 0x64, 0, 0]
+            ['c', 'd', '\0', '\0']
+        );
+    }
+
+    #[test]
+    fn cell_get_multi_matches_scalar_getters() {
+        use crate::screen::{CellContentTag, CellSemanticContent, CellWide, cell};
+
+        let mut terminal = Terminal::new(8, 1).unwrap();
+        // Keep styling and hyperlink flags independent to catch swapped outputs.
+        terminal.vt_write(
+            "a\x1b[1mB\x1b[0m\x1b]8;;https://example.com\x1b\\c\x1b]8;;\x1b\\界e\u{301}\x1b[1\"q\x1b]133;P;k=i\x07P".as_bytes(),
+        );
+        let mut state = RenderState::new().unwrap();
+        let snapshot = state.update(&terminal).unwrap();
+        let mut rows = RowIterator::new().unwrap();
+        let mut iteration = rows.update(&snapshot).unwrap();
+        let cells: Vec<_> = iteration.next().unwrap().cells_raw().unwrap().collect();
+        for cell in &cells {
+            // Deliberately reorder the queries, including a duplicate key.
+            let (
+                hyperlink,
+                codepoint,
+                tag,
+                styling,
+                wide,
+                style,
+                text,
+                protected,
+                semantic,
+                duplicate,
+            ) = cell
+                .get_multi((
+                    cell::HasHyperlink,
+                    cell::Codepoint,
+                    cell::ContentTag,
+                    cell::HasStyling,
+                    cell::Wide,
+                    cell::StyleId,
+                    cell::HasText,
+                    cell::Protected,
+                    cell::SemanticContent,
+                    cell::Codepoint,
+                ))
+                .unwrap();
+            assert_eq!(
+                (
+                    codepoint, tag, wide, text, styling, style, hyperlink, protected, semantic
+                ),
+                (
+                    cell.codepoint().unwrap(),
+                    cell.content_tag().unwrap(),
+                    cell.wide().unwrap(),
+                    cell.has_text().unwrap(),
+                    cell.has_styling().unwrap(),
+                    cell.style_id().unwrap(),
+                    cell.has_hyperlink().unwrap(),
+                    cell.is_protected().unwrap(),
+                    cell.semantic_content().unwrap()
+                )
+            );
+            assert_eq!(duplicate, codepoint);
+            assert_eq!(cell.get_multi((cell::Codepoint,)).unwrap(), (codepoint,));
+        }
+        // Independent expectations catch a shared error in a typed key used
+        // by both the named getter and the batch path.
+        assert_eq!(
+            cells
+                .iter()
+                .map(|c| c.codepoint().unwrap())
+                .collect::<Vec<_>>(),
+            ['a', 'B', 'c', '界', '\0', 'e', 'P', '\0']
+        );
+        assert!(cells[1].has_styling().unwrap());
+        assert!(!cells[1].has_hyperlink().unwrap());
+        assert!(cells[2].has_hyperlink().unwrap());
+        assert!(!cells[2].has_styling().unwrap());
+        assert_eq!(cells[3].wide().unwrap(), CellWide::Wide);
+        assert_eq!(cells[4].wide().unwrap(), CellWide::SpacerTail);
+        assert_eq!(
+            cells[5].content_tag().unwrap(),
+            CellContentTag::CodepointGrapheme
+        );
+        assert!(cells[6].is_protected().unwrap());
+        assert!(!cells[0].is_protected().unwrap());
+        assert_eq!(
+            cells[6].semantic_content().unwrap(),
+            CellSemanticContent::Prompt
+        );
+        assert_eq!(
+            cells[0].semantic_content().unwrap(),
+            CellSemanticContent::Output
+        );
+    }
+
+    #[test]
+    fn cell_get_multi_reads_background_colors() {
+        use crate::{
+            color::{PaletteIndex, Rgb},
+            point::{Coordinate, Point},
+            screen::{CellContentTag, cell},
+        };
+
+        let mut terminal = Terminal::new(2, 1).unwrap();
+        let point = Point::Viewport(Coordinate { x: 0, y: 0 });
+        terminal.vt_write(b"\x1b[48;5;173m\x1b[2K");
+        let cell = terminal.grid_ref(point).unwrap().cell().unwrap();
+        let (palette, tag) = cell
+            .get_multi((cell::ColorPalette, cell::ContentTag))
+            .unwrap();
+        assert_eq!(tag, CellContentTag::BgColorPalette);
+        assert_eq!(palette, PaletteIndex(173));
+
+        terminal.vt_write(b"\x1b[48;2;18;52;86m\x1b[2K");
+        let cell = terminal.grid_ref(point).unwrap().cell().unwrap();
+        let (tag, rgb) = cell.get_multi((cell::ContentTag, cell::ColorRgb)).unwrap();
+        assert_eq!(tag, CellContentTag::BgColorRgb);
+        assert_eq!(
+            rgb,
+            Rgb {
+                r: 18,
+                g: 52,
+                b: 86
+            }
         );
     }
 
@@ -2349,8 +2533,7 @@ mod tests {
         assert_eq!(text, "");
     }
 
-    /// Upstream's `GRAPHEMES_BUF` takes no length and writes unchecked, so a
-    /// short buffer must be rejected on the Rust side before calling C.
+    /// Short buffers receive a prefix and the required capacity.
     #[test]
     fn graphemes_buf_rejects_short_buffer() {
         let mut terminal = Terminal::new(4, 1).unwrap();
@@ -2364,13 +2547,13 @@ mod tests {
         let mut cell_iteration = cells.update(iteration.next().unwrap()).unwrap();
         cell_iteration.next().unwrap();
 
-        // One slot short: rejected with the needed size, buffer untouched.
+        // One slot short: the prefix is written and the needed size reported.
         let mut short = ['x'];
         assert!(matches!(
             cell_iteration.graphemes_buf(&mut short),
             Err(Error::OutOfSpace { required: 2 })
         ));
-        assert_eq!(short, ['x']);
+        assert_eq!(short, ['e']);
 
         // Exactly the needed size: filled with base then combining mark.
         let mut exact = ['x'; 2];
@@ -2436,11 +2619,13 @@ mod tests {
 
         // A 1x1 RGB image displayed at the cursor, but no cell size yet.
         terminal.vt_write(b"\x1b_Ga=T,f=24,s=1,v=1,i=1,q=2;////\x1b\\");
+
         // The image was stored, so an empty list is due to the cell size.
         // Only the check needs the `kitty` wrappers; libghostty stores the
         // image either way.
         #[cfg(feature = "kitty-graphics")]
         assert!(terminal.kitty_graphics().unwrap().image(1).is_some());
+
         let snapshot = state.update(&terminal).unwrap();
         let generation = snapshot.image_placements_generation().unwrap();
         {
@@ -2519,7 +2704,8 @@ mod tests {
         // only the `kitty` wrappers can read.
         #[cfg(feature = "kitty-graphics")]
         {
-            let image = terminal.kitty_graphics().unwrap().image(7).unwrap();
+            let graphics = terminal.kitty_graphics().unwrap();
+            let image = graphics.image(7).unwrap();
             assert_eq!(found[0].1, image.generation().unwrap());
         }
 
@@ -2661,7 +2847,7 @@ mod tests {
         // refuses everything makes creating it fail.
         let capped = crate::alloc::testing::Capped::new(0);
         assert!(matches!(
-            ImageIterator::new_with_alloc(&capped.allocator()),
+            ImageIterator::new_in(&capped.allocator()),
             Err(Error::OutOfMemory)
         ));
     }
@@ -2677,7 +2863,7 @@ mod tests {
         terminal.vt_write(b"\x1b_Ga=T,f=24,s=1,v=1,i=1,q=2;////\x1b\\");
 
         let mut state = RenderState::new().unwrap();
-        let mut images = ImageIterator::new_with_alloc(&alloc).unwrap();
+        let mut images = ImageIterator::new_in(&alloc).unwrap();
         let snapshot = state.update(&terminal).unwrap();
         let found = placements(&mut images, &snapshot);
         assert_eq!(found.len(), 1);

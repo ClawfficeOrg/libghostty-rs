@@ -51,15 +51,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Building
 
-Requires [Zig](https://ziglang.org/) 0.17.x on PATH, or selected through `ZIG`.
+The minimum supported Rust version (MSRV) is **1.96**. Enabling the
+`allocator_api` feature requires **Rust 1.100** or newer. This feature adapts
+allocators implementing `std::alloc::Allocator`; it no longer uses
+`allocator-api2`. Custom allocators must implement the standard library trait.
+Cargo's `rust-version` remains `1.96` because Cargo cannot declare a separate
+MSRV for an optional feature; enabling `allocator_api` on an older compiler
+produces a compile-time error.
+
+By default, both crates use an installed libghostty-vt. The build automatically
+probes `libghostty-vt-static` through `pkg-config`. It does not download anything
+or require Zig or Git. If discovery fails, install the library or choose one
+of the alternatives below. The checked-in bindings must match the installed
+C API; arbitrary library revisions are not guaranteed to work.
+
+For an installation without pkg-config, set `GHOSTTY_DIR` to the installation
+prefix (containing `lib/` and `include/`), or set both `GHOSTTY_LIB_DIR` and
+`GHOSTTY_INCLUDE_DIR` for split installations such as Nix outputs. These
+override pkg-config discovery. The header directory must contain `ghostty/vt.h`.
+When cross-compiling, supply a library for the target, not the host.
+
+Enable `vendored` to compile the pinned sources into a static library with Zig:
+
+```toml
+libghostty-vt = { version = "0.2.1", features = ["vendored"] }
+```
+
+This feature takes precedence over installed libraries. It requires
+[Zig](https://ziglang.org/) 0.17.x on PATH, or selected through `ZIG`.
 Set `ZIG` to an executable path or command name, without arguments, to override
-the default `zig` executable. By default, the ghostty source is fetched
-automatically at build time from the pinned commit in `build.rs`.
-Set `GHOSTTY_SOURCE_DIR` to make the build use a local Ghostty
-checkout instead. Package managers that need network-free builds can also set
-`GHOSTTY_ZIG_SYSTEM_DIR` to a pre-fetched Zig package directory; this is passed
-to `zig build --system` so Zig does not download package dependencies during
-the Cargo build script.
+the default `zig` executable. The build downloads the official source tarball
+through `ureq` with Rustls and verifies its pinned SHA-256 checksum. Verified
+archives and extracted sources are cached under Cargo's `OUT_DIR`. Network or
+checksum failures stop the build. No build path requires Git, and no prebuilt
+libraries are downloaded.
+
+With `vendored` enabled, set `GHOSTTY_SOURCE_DIR` to use local Ghostty sources
+instead of downloading them. Package managers that need network-free builds
+can also set `GHOSTTY_ZIG_SYSTEM_DIR` to a pre-fetched Zig package directory.
+This is passed to `zig build --system` so Zig does not download dependencies.
+The HTTP, checksum, and archive dependencies are enabled only by `vendored`.
 
 Vendored builds derive Zig's optimize mode from Cargo's profile: dev builds use
 `Debug`, size-optimized builds use `ReleaseSmall`, and other release builds use
@@ -71,23 +102,24 @@ run on older processors. For a binary that will run on the build machine, set
 `LIBGHOSTTY_VT_SYS_CPU=native`; a named Zig CPU model such as `x86_64_v3` can be
 used when all deployment machines support that target.
 
-The `pkg-config` path is opt-in. If you enable `libghostty-vt-sys/pkg-config`,
-the build will prefer an installed `libghostty-vt` discovered through
-`pkg-config` when `GHOSTTY_SOURCE_DIR` is unset. libghostty-vt is pre-1.0, so
-the checked-in bindings are expected to move with the pinned Ghostty source and
-do not guarantee compatibility with arbitrary installed C API revisions. An
-explicit `GHOSTTY_SOURCE_DIR` always wins.
+Native Nix builds and the default dev shell provide upstream's pinned
+`libghostty-vt` package through `buildInputs`. Cargo discovers it automatically
+through pkg-config, with no extra Cargo feature. Nix can substitute the library
+from Ghostty's binary cache when available. Wasm and the explicit iOS vendored
+check build from source instead.
 
-Nix builds in this repository prefetch the pinned Ghostty source and Ghostty's
-Zig package dependencies up front, then set `GHOSTTY_SOURCE_DIR` and
-`GHOSTTY_ZIG_SYSTEM_DIR` for the Cargo build. Downstream Nix packaging should
-use the same contract rather than adding `git` or allowing network access in
-the sandbox.
+Downstream Nix source builds can enable `vendored`, prefetch the pinned Ghostty
+source and its Zig dependencies, then set `GHOSTTY_SOURCE_DIR` and
+`GHOSTTY_ZIG_SYSTEM_DIR` rather than allowing network access in the sandbox.
 
 By default, `libghostty-vt` and `libghostty-vt-sys` link `libghostty-vt.a`.
 This statically links the Ghostty VT archive, but the final binary may still
 depend on platform runtime libraries. To link the shared library instead,
-enable `libghostty-vt/link-dynamic`.
+enable `libghostty-vt/link-dynamic`. It probes the `libghostty-vt` pkg-config
+module instead. `vendored` and `link-dynamic` are mutually exclusive.
+On Windows, put the shared library DLL next to the executable or on PATH.
+An explicitly supplied static archive must match the target's linker; the
+upstream GNU release archive does not support MSVC's `link.exe`.
 
 ```sh
 nix develop
@@ -98,8 +130,8 @@ cargo build --manifest-path example/Cargo.toml --workspace
 
 ### Regenerating bindings
 
-`crates/libghostty-vt-sys/src/bindings.rs` is checked in and must match the
-Ghostty commit pinned in both `crates/libghostty-vt-sys/build.rs` and
+`bindings.rs` and `layouts.rs` in `crates/libghostty-vt-sys/src/` are checked
+in and must match the Ghostty commit pinned in `crates/libghostty-vt-sys/build.rs` and
 `flake.nix` (run `nix flake update ghostty` after changing the latter); the
 `bindings-fresh` Nix check fails otherwise. After bumping the pin, regenerate
 the bindings from the dev shell:
@@ -110,7 +142,14 @@ cargo run -p libghostty-vt-sys --features bindgen-tool --bin gen-bindings && car
 
 The generator reads the headers from `GHOSTTY_INCLUDE_DIR`, or from
 `GHOSTTY_SOURCE_DIR/include`, and otherwise from the headers the build script
-installed for that same build.
+installed for that same build. It parses them for each vendored target using
+explicit Clang targets and verifies that the API declarations are identical.
+`layouts.rs` holds compile-time size, alignment and field-offset assertions,
+gated by the target ABI reported by `rustc`. Targets share checks only when
+Clang generated identical assertions. Adding a vendored target also requires
+adding it to the generator's `TARGETS` list; unlisted targets receive no layout
+checks. Regeneration needs no target SDKs or installed cross-target Rust standard
+libraries, and ordinary builds need neither Clang nor the generator.
 
 ### Miri Verification
 
@@ -127,6 +166,51 @@ Ghostty FFI backend.
 
 Use `nix develop .#miri` when working interactively with the same toolchain.
 
+### WebAssembly
+
+Wasm support is selected by the Rust target, not a Cargo feature. The existing
+Rust API links Ghostty's static archive into the application's Wasm module;
+no JavaScript bindings or browser dependencies are added to either library crate.
+Do not enable `link-dynamic` on Wasm.
+
+| Rust target | Zig target | Toolchain |
+| --- | --- | --- |
+| `wasm32-unknown-unknown` | `wasm32-freestanding` | Stable Rust, including the MSRV |
+| `wasm64-unknown-unknown` | `wasm64-freestanding` | Nightly with `rust-src` and `-Zbuild-std=std,panic_abort`; a Memory64-capable runtime |
+
+The pinned Ghostty revision builds both freestanding architectures. Its
+`wasm32-wasi` build fails because its panic/stderr path requires libc without
+linking it, and its standalone Emscripten module fails to link libc. WASI
+(including Rust's preview variants) and Emscripten are not supported by this
+integration until those upstream build paths work. `wasm32v1-none` is a
+`no_std` Rust target; these crates require `std`. Wasm does not imply support
+for Rust threads, filesystem access, or networking.
+
+The [browser example](example/wasm_rs/README.md) ports upstream's `wasm-vt`
+demo to the Rust API. Its ABI and allocator smoke tests are separate from
+the demo. Run both with Node.js (provided by the dev shells):
+
+```sh
+nix develop -c cargo build --locked --manifest-path example/Cargo.toml -p wasm_rs --lib --example smoke --target wasm32-unknown-unknown --features wasm_rs/vendored --release
+nix develop -c node example/wasm_rs/run.mjs example/target/wasm32-unknown-unknown/release/examples/smoke.wasm example/target/wasm32-unknown-unknown/release/wasm_rs.wasm
+
+nix develop .#wasm64 -c cargo build -Zbuild-std=std,panic_abort --locked --manifest-path example/Cargo.toml -p wasm_rs --lib --example smoke --target wasm64-unknown-unknown --features wasm_rs/vendored --release
+nix develop .#wasm64 -c node example/wasm_rs/run.mjs example/target/wasm64-unknown-unknown/release/examples/smoke.wasm example/target/wasm64-unknown-unknown/release/wasm_rs.wasm
+```
+
+CI also executes Debug builds. Ghostty's Debug Wasm build imports
+`env.log(pointer, length)`; the example runner supplies it. Its release build
+discards logs instead of calling the native logger hook. Embedders must
+register a cryptographically secure source through
+`sys::set_secure_random_source` before using operations that require entropy;
+freestanding Ghostty has no platform entropy source. Browser applications can
+supply Web Crypto from their own host integration.
+
+The raw `ghostty_wasm_*` allocation helpers are available through
+`libghostty-vt-sys` on Wasm. Rust callers normally use the existing owned types
+and allocator APIs instead; the helpers are intended for hosts managing raw
+Wasm memory. Do not mix their allocations with `ghostty_free` or Rust's heap.
+
 ### Running the example
 
 The examples live in their own workspace under `example/`. To run one, enter
@@ -138,7 +222,5 @@ cargo run
 
 With `link-dynamic`, `cargo run` finds the shared library by itself. To run a
 built example directly instead, set `LD_LIBRARY_PATH` on Linux or
-`DYLD_LIBRARY_PATH` on macOS to the directory containing the generated
-`libghostty-vt` shared library. The examples have their own target directory,
-so with the default vendored build it is under `example/target/`, at
-`<profile>/build/libghostty-vt-sys-*/out/ghostty-install/lib`.
+`DYLD_LIBRARY_PATH` on macOS to the directory containing the installed
+`libghostty-vt` shared library.

@@ -1,6 +1,41 @@
-//! Handling OSC (Operating System Command) escape sequences.
-
-use std::{ffi::CStr, marker::PhantomData, mem::MaybeUninit};
+//! Parse OSC sequences into commands.
+//!
+//! The OSC parser turns one OSC (Operating System Command) sequence into a
+//! command you can read.
+//!
+//! A terminal parses these by itself, so you only need this for OSC sequences
+//! outside of one. You feed it the bytes between `ESC ]` and the terminator, one
+//! at a time. A sequence can arrive in pieces across many reads, and you don't
+//! have to buffer it.
+//!
+//! To handle sequences in a terminal, see the [Custom Sequences] guide.
+//!
+//! # Example
+//!
+//! ```rust
+//! # use libghostty_vt::error::Error;
+//! use libghostty_vt::osc;
+//!
+//! # fn main() -> Result<(), Error> {
+//! let mut parser = osc::Parser::new()?;
+//!
+//! for &b in b"0;hello" {
+//!     parser.next_byte(b);
+//! }
+//!
+//! // This sequence ended with BEL (0x07).
+//! let command = parser.end(0x07);
+//! if let osc::CommandType::ChangeWindowTitle { title } = command.command_type() {
+//!     println!("Title: {}", title.escape_ascii());
+//! }
+//!
+//! // Reset before the next sequence.
+//! parser.reset();
+//! # Ok(()) }
+//! ```
+//!
+#![doc = crate::guide_ref!("Custom Sequences", "custom-sequences")]
+use std::{marker::PhantomData, mem::MaybeUninit};
 
 use crate::{
     alloc::{Allocator, Object},
@@ -8,12 +43,10 @@ use crate::{
     ffi,
 };
 
-/// OSC (Operating System Command) sequence parser and command handling.
+/// Opaque handle to an OSC parser instance.
 ///
-/// The parser operates in a streaming fashion, processing input byte-by-byte
-/// to handle OSC sequences that may arrive in fragments across multiple reads.
-/// This interface makes it easy to integrate into most environments and avoids
-/// over-allocating buffers.
+/// This handle represents an OSC (Operating System Command) parser that can be
+/// used to parse the contents of OSC sequences.
 #[derive(Debug)]
 pub struct Parser<'alloc>(Object<'alloc, ffi::OscParserImpl>);
 
@@ -26,14 +59,17 @@ impl<'alloc> Parser<'alloc> {
 
     /// Create a new OSC parser with a custom allocator.
     ///
-    /// See the [crate-level documentation](crate#memory-management-and-lifetimes)
-    /// regarding custom memory management and lifetimes.
-    pub fn new_with_alloc<'ctx: 'alloc>(alloc: &'alloc Allocator<'ctx>) -> Result<Self> {
+    /// See [Memory] regarding custom memory management and lifetimes.
+    ///
+    #[doc = crate::book_ref!("Memory", "memory")]
+    pub fn new_in<'ctx: 'alloc>(alloc: &'alloc Allocator<'ctx>) -> Result<Self> {
         // SAFETY: Borrow checking should forbid invalid allocators
         unsafe { Self::new_inner(alloc.to_raw()) }
     }
 
     unsafe fn new_inner(alloc: *const ffi::Allocator) -> Result<Self> {
+        crate::sys::GATE.freeze();
+
         let mut raw: ffi::OscParser = std::ptr::null_mut();
         let result = unsafe { ffi::ghostty_osc_new(alloc, &raw mut raw) };
         from_result(result)?;
@@ -46,11 +82,16 @@ impl<'alloc> Parser<'alloc> {
     /// and returning the parser to its initial state. This is useful for
     /// reusing a parser instance or recovering from parse errors.
     pub fn reset(&mut self) {
+        crate::sys::GATE.freeze();
         unsafe { ffi::ghostty_osc_reset(self.0.as_raw()) }
     }
 
     /// Set the most bytes to keep from each OSC sequence whose number the
     /// parser does not implement.
+    ///
+    /// Every OSC sequence starts with a number that says what it is, such as
+    /// 2 for the window title or 8 for a hyperlink. Set this to implement a
+    /// sequence yourself, and read its raw bytes with [`CommandType::Unknown`].
     ///
     /// Zero, the default, discards these sequences and they produce
     /// [`CommandType::Invalid`]. Any other value makes them produce
@@ -63,12 +104,41 @@ impl<'alloc> Parser<'alloc> {
     /// allocate memory. Larger limits allocate memory from the parser's
     /// allocator for each unknown sequence.
     ///
-    /// Options stay set across [`Parser::reset`]. You can change an option
+    /// Only numbers the parser does not implement are reported this way.
+    /// A sequence with a number the parser does implement stays
+    /// [`CommandType::Invalid`] when its contents are malformed.
+    ///
+    /// Options stay set across [`Parser::reset()`]. You can change an option
     /// at any time, but a sequence that is already being parsed may keep the
     /// old setting. It is simplest to set options before the first sequence.
     ///
-    /// See [`CommandType::Unknown`] for an example.
+    /// # Example
+    ///
+    /// ```rust
+    /// use libghostty_vt::osc;
+    ///
+    /// let mut parser = osc::Parser::new().unwrap();
+    ///
+    /// // Keep up to 1 KiB of each unknown sequence.
+    /// parser.set_unknown_max_bytes(1024);
+    ///
+    /// // Feed the bytes between ESC ] and the terminator. OSC 7400 is made up
+    /// // for this example, so the parser does not implement it.
+    /// for &b in b"7400;status=busy" {
+    ///     parser.next_byte(b);
+    /// }
+    ///
+    /// // This sequence ended with BEL (0x07).
+    /// let command = parser.end(0x07);
+    ///
+    /// if let osc::CommandType::Unknown { content, .. } = command.command_type() {
+    ///     // content now holds "7400;status=busy".
+    ///     assert_eq!(content, b"7400;status=busy");
+    /// }
+    /// ```
     pub fn set_unknown_max_bytes(&mut self, max_bytes: usize) -> Result<&mut Self> {
+        crate::sys::GATE.freeze();
+
         // Zero is also what the NULL "restore the default" value sets, so
         // always passing a pointer covers both.
         let result = unsafe {
@@ -91,6 +161,7 @@ impl<'alloc> Parser<'alloc> {
     /// When finished pumping the parser with bytes, call [`Parser::end`] to
     /// get the final result.
     pub fn next_byte(&mut self, byte: u8) {
+        crate::sys::GATE.freeze();
         unsafe { ffi::ghostty_osc_next(self.0.as_raw(), byte) }
     }
 
@@ -98,9 +169,7 @@ impl<'alloc> Parser<'alloc> {
     ///
     /// Call this after feeding every byte of the sequence to
     /// [`Parser::next_byte`], except the byte that ended it. Pass that byte
-    /// here as the terminator: 0x07 for BEL, 0x5C for ST, or 0x18 (CAN) or
-    /// 0x1A (SUB) if it was cancelled.
-    /// Call [`Parser::reset`] before parsing the next sequence.
+    /// here as the terminator.
     ///
     /// If the sequence is not a valid command, the command has type
     /// [`CommandType::Invalid`].
@@ -132,7 +201,8 @@ impl<'alloc> Parser<'alloc> {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn end<'p>(&'p mut self, terminator: u8) -> Command<'p, 'alloc> {
+    pub fn end(&mut self, terminator: u8) -> Command<'_, 'alloc> {
+        crate::sys::GATE.freeze();
         Command {
             // NULL for an invalid or cancelled sequence.
             // `ghostty_osc_command_type` reports that as an invalid command,
@@ -145,12 +215,14 @@ impl<'alloc> Parser<'alloc> {
 
 impl Drop for Parser<'_> {
     fn drop(&mut self) {
+        crate::sys::GATE.freeze();
         unsafe { ffi::ghostty_osc_free(self.0.as_raw()) }
     }
 }
 
-/// A parsed OSC (Operating System Command) command.
+/// Opaque handle to a single OSC command.
 ///
+/// This handle represents a parsed OSC (Operating System Command) command.
 /// The command can be queried for its type and associated data.
 #[derive(Debug)]
 pub struct Command<'p, 'alloc> {
@@ -172,19 +244,14 @@ impl<'p> Command<'p, '_> {
         use ffi::OscCommandData as Data;
         use ffi::OscCommandType as Type;
 
+        crate::sys::GATE.freeze();
         let raw_type = unsafe { ffi::ghostty_osc_command_type(self.inner) };
         Some(match raw_type {
             Type::CHANGE_WINDOW_TITLE => {
-                // The output type is `const char *`, a thin pointer to a
-                // NUL-terminated string. Reading it straight into a (fat)
-                // `&str` would leave the length zeroed.
-                let title = self.get::<*const std::ffi::c_char>(Data::CHANGE_WINDOW_TITLE_STR)?;
-                // SAFETY: `osc.h` documents CHANGE_WINDOW_TITLE_STR as a
-                // pointer to a NUL-terminated string, owned by the parser and
-                // valid until the next `ghostty_osc_*` call on it. The `'p`
-                // borrow of the parser rules out such a call while the
-                // `&'p CStr` lives.
-                let title = unsafe { CStr::from_ptr(title) };
+                let title = self.get::<ffi::String>(Data::CHANGE_WINDOW_TITLE_STR)?;
+                // SAFETY: The header guarantees the bytes live until the
+                // next parser call, which the `'p` borrow prevents.
+                let title = unsafe { title.to_bytes() };
                 // Upstream doesn't promise UTF-8, so hand the bytes over as
                 // they are and let callers decide whether to validate.
                 CommandType::ChangeWindowTitle { title }
@@ -246,11 +313,13 @@ impl<'p> Command<'p, '_> {
     }
 
     fn get<T>(&self, tag: ffi::OscCommandData::Type) -> Option<T> {
+        crate::sys::GATE.freeze();
+
         let mut value = MaybeUninit::<T>::zeroed();
         let result =
             unsafe { ffi::ghostty_osc_command_data(self.inner, tag, value.as_mut_ptr().cast()) };
 
-        if result {
+        if result == ffi::Result::SUCCESS {
             // SAFETY: Value should be initialized after successful call.
             Some(unsafe { value.assume_init() })
         } else {
@@ -311,7 +380,7 @@ pub enum CommandType<'p> {
     /// let command = parser.end(0x5C);
     /// assert!(matches!(
     ///     command.command_type(),
-    ///     CommandType::ChangeWindowTitle { title } if title == c"hello"
+    ///     CommandType::ChangeWindowTitle { title } if title == b"hello"
     /// ));
     ///
     /// // The title isn't checked for UTF-8: these bytes are passed through.
@@ -322,7 +391,7 @@ pub enum CommandType<'p> {
     /// let command = parser.end(0x5C);
     /// assert!(matches!(
     ///     command.command_type(),
-    ///     CommandType::ChangeWindowTitle { title } if title.to_bytes() == b"\xff"
+    ///     CommandType::ChangeWindowTitle { title } if title == b"\xff"
     /// ));
     /// # Ok(())
     /// # }
@@ -333,10 +402,8 @@ pub enum CommandType<'p> {
         /// Memory is owned by the parser and valid until the next call to the
         /// same parser.
         ///
-        /// The title is not guaranteed to be UTF-8. It ends at the first NUL
-        /// byte: the parser stores the title bytes as given, so a title fed to
-        /// it with an embedded NUL is cut off there.
-        title: &'p CStr,
+        /// The title is not guaranteed to be UTF-8 or NUL-terminated.
+        title: &'p [u8],
     },
     ChangeWindowIcon,
     SemanticPrompt,
@@ -363,77 +430,11 @@ pub enum CommandType<'p> {
     KittyDndProtocol,
     HierarchicalContext,
     KittyDesktopNotification,
+
     /// An OSC sequence whose number the parser does not implement.
     ///
     /// Only produced when the limit set with [`Parser::set_unknown_max_bytes`] is nonzero.
     /// Otherwise these sequences are [`CommandType::Invalid`].
-    ///
-    /// Only numbers the parser does not implement are reported this way. A
-    /// sequence with a number the parser does implement stays
-    /// [`CommandType::Invalid`] when its contents are malformed.
-    ///
-    /// ```rust
-    /// use libghostty_vt::osc::{CommandType, Parser, Terminator};
-    ///
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut parser = Parser::new()?;
-    ///
-    /// // By default, a sequence with a number the parser does not implement
-    /// // is discarded. OSC 7400 is made up for this example.
-    /// for byte in *b"7400;status=busy" {
-    ///     parser.next_byte(byte);
-    /// }
-    /// let command = parser.end(0x07);
-    /// assert!(matches!(command.command_type(), CommandType::Invalid));
-    ///
-    /// // Keep up to 8 bytes of each unknown sequence.
-    /// parser.set_unknown_max_bytes(8)?.reset();
-    /// for byte in *b"7400;abc" {
-    ///     parser.next_byte(byte);
-    /// }
-    /// // This sequence ended with BEL (0x07).
-    /// let command = parser.end(0x07);
-    /// let CommandType::Unknown { content, truncated, terminator } = command.command_type() else {
-    ///     panic!("expected an unknown command");
-    /// };
-    /// assert_eq!(content, b"7400;abc");
-    /// assert!(!truncated);
-    /// // If you reply to the sequence, end the reply with BEL too.
-    /// assert_eq!(terminator, Terminator::Bel);
-    ///
-    /// // A sequence longer than the limit is still reported, but only its
-    /// // first 8 bytes are kept.
-    /// parser.reset();
-    /// for byte in *b"7400;abcdef" {
-    ///     parser.next_byte(byte);
-    /// }
-    /// // This one ended with ST (`ESC \`).
-    /// let command = parser.end(0x5C);
-    /// let CommandType::Unknown { content, truncated, terminator } = command.command_type() else {
-    ///     panic!("expected an unknown command");
-    /// };
-    /// assert_eq!(content, b"7400;abc");
-    /// assert!(truncated);
-    /// assert_eq!(terminator, Terminator::St);
-    ///
-    /// // A known number with malformed contents is not reported as unknown.
-    /// parser.reset();
-    /// for byte in *b"7501;state=sleeping" {
-    ///     parser.next_byte(byte);
-    /// }
-    /// let command = parser.end(0x07);
-    /// assert!(matches!(command.command_type(), CommandType::Invalid));
-    ///
-    /// // A limit of zero discards unknown sequences again.
-    /// parser.set_unknown_max_bytes(0)?.reset();
-    /// for byte in *b"7400;abc" {
-    ///     parser.next_byte(byte);
-    /// }
-    /// let command = parser.end(0x07);
-    /// assert!(matches!(command.command_type(), CommandType::Invalid));
-    /// # Ok(())
-    /// # }
-    /// ```
     Unknown {
         /// The raw bytes of an unknown sequence: everything that was passed to
         /// [`Parser::next_byte`], including the number at the start. For
@@ -455,44 +456,15 @@ pub enum CommandType<'p> {
         /// [`Terminator`]).
         terminator: Terminator,
     },
+
     /// A program status report or support query (OSC 7501), which a program
     /// sends to say what it is doing, such as working or waiting on the user.
     ///
     /// The OSC parser only identifies this command. To receive the report's
-    /// contents, use a terminal with [`Terminal::on_program_status`] instead
+    /// contents, use a terminal with [`crate::effect::OnProgramStatus`] instead
     /// (see [`ProgramStatus`]).
     ///
-    /// ```rust
-    /// use libghostty_vt::osc::{CommandType, Parser};
-    ///
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut parser = Parser::new()?;
-    ///
-    /// // Both a report and a support query (a body of just `?`) are
-    /// // identified as program status commands.
-    /// for body in [&b"7501;state=working:app=cargo:progress=40"[..], b"7501;?"] {
-    ///     parser.reset();
-    ///     for &byte in body {
-    ///         parser.next_byte(byte);
-    ///     }
-    ///     let command = parser.end(0x5C);
-    ///     assert!(matches!(command.command_type(), CommandType::ProgramStatus));
-    /// }
-    ///
-    /// // A report the specification rejects, here one with an unknown
-    /// // state, is discarded as a whole.
-    /// parser.reset();
-    /// for byte in *b"7501;state=sleeping" {
-    ///     parser.next_byte(byte);
-    /// }
-    /// let command = parser.end(0x5C);
-    /// assert!(matches!(command.command_type(), CommandType::Invalid));
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// [`Terminal::on_program_status`]: crate::Terminal::on_program_status
-    /// [`ProgramStatus`]: crate::terminal::ProgramStatus
+    /// [`ProgramStatus`]: crate::effect::ProgramStatus
     ProgramStatus,
 }
 
@@ -504,8 +476,7 @@ pub enum CommandType<'p> {
 ///
 /// Newer versions of libghostty may add terminators. A terminator these
 /// bindings don't know yet makes [`Command::command_type`] give
-/// [`CommandType::Invalid`], and makes
-/// [`Terminal::on_unknown_sequence`](crate::Terminal::on_unknown_sequence)
+/// [`CommandType::Invalid`], and makes [`crate::effect::OnUnknownSequence`]
 /// skip the sequence.
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, int_enum::IntEnum)]

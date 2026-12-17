@@ -8,7 +8,6 @@
 
 #![deny(unsafe_code)] // Well, almost.
 use std::{
-    cell::Cell,
     collections::HashMap,
     time::{Duration, Instant},
 };
@@ -24,18 +23,17 @@ use nix::sys::wait;
 
 use libghostty_vt::{
     alloc::Bytes,
-    build_info,
+    build_info, color,
+    effect,
     key::{self, Key},
-    kitty::graphics::{self, DecodePng, DecodedImage, Graphics},
+    kitty::graphics::{self, Graphics},
     mouse,
+    point::{Coordinate, Point},
     render::{CellIterator, ImageIterator, ImageLayer, ImageProtocol, RenderState, RowIterator},
+    report::{ColorScheme, SizeReportSize},
     selection::gesture::{DragEvent, Geometry, Gesture, PressEvent, ReleaseEvent},
-    style::RgbColor,
-    terminal::{
-        ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType, Point,
-        PointCoordinate, PrimaryDeviceAttributes, ScrollViewport, SecondaryDeviceAttributes,
-        SizeReportSize, Terminal,
-    },
+    terminal::{ScrollViewport, Terminal},
+    sys::{self, DecodePng, DecodedImage},
 };
 
 use crate::pty::{Child, Pty, PtyError};
@@ -67,6 +65,79 @@ const CELL_GAP: f32 = 0.0;
 /// Vertical gap between rows.
 const ROW_GAP: f32 = 12.0;
 
+struct Handler {
+    cols: u16,
+    rows: u16,
+    dims: Dimensions,
+    pty: Pty,
+}
+
+/// pty_write effect — the terminal calls this whenever a VT sequence
+/// requires a response back to the application (device status reports,
+/// mode queries, device attributes, etc.).  Without this, programs like
+/// vim and tmux that probe terminal capabilities would hang.
+impl effect::OnPtyWrite for Handler {
+    fn on_pty_write(&mut self, _terminal: &Terminal<'_>, data: &[u8]) {
+        self.pty.write(data);
+    }
+}
+
+/// size effect — responds to XTWINOPS size queries (CSI 14/16/18 t)
+/// so programs can discover the terminal geometry in cells and pixels.
+impl effect::OnSize for Handler {
+    fn on_size(&mut self, _terminal: &Terminal<'_>) -> Option<SizeReportSize> {
+        Some(SizeReportSize {
+            rows: self.rows,
+            columns: self.cols,
+            cell_width: self.dims.cell_width as u32,
+            cell_height: self.dims.cell_height as u32,
+        })
+    }
+}
+
+/// device_attributes effect — responds to DA1/DA2/DA3 queries so
+/// terminal applications can identify the terminal's capabilities.
+/// We report VT220-level conformance with a modest feature set.
+impl effect::OnDeviceAttributes for Handler {
+    fn on_device_attributes(&mut self, _terminal: &Terminal<'_>) -> Option<effect::DeviceAttributes> {
+        Some(effect::DeviceAttributes {
+            // DA1: VT220-level with a few common features.
+            primary: effect::PrimaryDeviceAttributes::new(
+                effect::ConformanceLevel::VT220,
+                &[
+                    effect::DeviceAttributeFeature::COLUMNS_132,
+                    effect::DeviceAttributeFeature::SELECTIVE_ERASE,
+                    effect::DeviceAttributeFeature::ANSI_COLOR,
+                ],
+            ),
+            // DA2: VT220-type, version 1, no ROM cartridge.
+            secondary: effect::SecondaryDeviceAttributes {
+                device_type: effect::DeviceType::VT220,
+                firmware_version: 1,
+                rom_cartridge: 0,
+            },
+            // DA3: default unit id (0).
+            tertiary: effect::TertiaryDeviceAttributes::default(),
+        })
+    }
+}
+
+/// xtversion effect — responds to CSI > q with our application name.
+impl effect::OnXtversion for Handler {
+    fn on_xtversion<'t>(&mut self, _terminal: &'t Terminal<'_>) -> Option<&'t [u8]> {
+        Some(b"ghostling-rs")
+    }
+}
+
+/// color_scheme effect — responds to CSI ? 996 n.
+/// We don't have any API to query the OS color scheme, so we return
+/// `None` to silently ignore the query rather than guessing.
+impl effect::OnColorScheme for Handler {
+    fn on_color_scheme<'t>(&mut self, _terminal: &'t Terminal<'_>) -> Option<ColorScheme> {
+        None
+    }
+}
+
 #[macroquad::main(macroquad_conf)]
 async fn main() -> Result<()> {
     // Initialize tracing with default log level set to info.
@@ -77,13 +148,7 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    // Make libghostty-vt emit through the same tracing subscriber.
-    // SAFETY: Only the main thread ever calls into libghostty.
-    #[expect(
-        unsafe_code,
-        reason = "libghostty's global settings are unsynchronized"
-    )]
-    unsafe { libghostty_vt::set_logger(Some(Box::new(libghostty_vt::log::TracingLogger))) }?;
+    sys::LOGGER.install(&sys::TracingLogger)?;
 
     let font = load_ttf_font_from_bytes(include_bytes!("../fonts/JetBrainsMono-Medium.ttf"))?;
 
@@ -92,26 +157,13 @@ async fn main() -> Result<()> {
     let mut dims = Dimensions::new(Some(&font));
     let (cols, rows) = dims.grid_size();
 
-    // Track window size so we only recalculate the grid on actual changes.
-    //
-    // This is kept in a Cell<T> since the terminal effect handler
-    // has to keep a reference to it, and we also want to modify it in the
-    // main loop below. Don't worry, this is completely safe and is just
-    // here to make the Rust compiler happy.
-    let grid_size = Cell::new((cols, rows));
-
     // Spawn a child shell connected to a pseudo-terminal.
     let (pty, mut child) = Pty::new(dims)?;
 
     // Install the PNG decoder so the terminal can handle PNG images in the
     // Kitty Graphics Protocol. This is a process-global setting and must be
     // done before any terminal is created.
-    // SAFETY: Only the main thread ever calls into libghostty.
-    #[expect(
-        unsafe_code,
-        reason = "libghostty's global settings are unsynchronized"
-    )]
-    unsafe { graphics::set_png_decoder(Some(Box::new(PngDecoder))) }?;
+    sys::PNG_DECODER.install(&PngDecoder)?;
 
     // Create a ghostty virtual terminal with the computed grid and 1000
     // lines of scrollback.  This holds all the parsed screen state (cells,
@@ -130,7 +182,7 @@ async fn main() -> Result<()> {
     terminal
         // Enable Kitty graphics by setting a storage limit.  Without this the
         // terminal rejects all image data.  64 MiB is a generous default.
-        .set_kitty_image_storage_limit(64 * 1024 * 1024)?
+        .set_kitty_image_storage_limit(Some(64 * 1024 * 1024))?
         // Allow images to be transmitted via file, temp file, and shared
         // memory mediums in addition to the default inline (direct) medium.
         // The temp file medium is restricted to the system temp directory.
@@ -144,55 +196,12 @@ async fn main() -> Result<()> {
     // sequences are silently dropped and those programs may hang or
     // fall back to degraded behavior.
     terminal
-        // write_pty effect — the terminal calls this whenever a VT sequence
-        // requires a response back to the application (device status reports,
-        // mode queries, device attributes, etc.).  Without this, programs like
-        // vim and tmux that probe terminal capabilities would hang.
-        .on_pty_write(|_t, data| pty.write(data))?
-        // size effect — responds to XTWINOPS size queries (CSI 14/16/18 t)
-        // so programs can discover the terminal geometry in cells and pixels.
-        .on_size({
-            let gs = &grid_size;
-            move |_term| {
-                let (columns, rows) = gs.get();
-                Some(SizeReportSize {
-                    rows,
-                    columns,
-                    cell_width: dims.cell_width as u32,
-                    cell_height: dims.cell_height as u32,
-                })
-            }
-        })?
-        // device_attributes effect — responds to DA1/DA2/DA3 queries so
-        // terminal applications can identify the terminal's capabilities.
-        // We report VT220-level conformance with a modest feature set.
-        .on_device_attributes(|_term| {
-            Some(DeviceAttributes {
-                // DA1: VT220-level with a few common features.
-                primary: PrimaryDeviceAttributes::new(
-                    ConformanceLevel::VT220,
-                    &[
-                        DeviceAttributeFeature::COLUMNS_132,
-                        DeviceAttributeFeature::SELECTIVE_ERASE,
-                        DeviceAttributeFeature::ANSI_COLOR,
-                    ],
-                ),
-                // DA2: VT220-type, version 1, no ROM cartridge.
-                secondary: SecondaryDeviceAttributes {
-                    device_type: DeviceType::VT220,
-                    firmware_version: 1,
-                    rom_cartridge: 0,
-                },
-                // DA3: default unit id (0).
-                tertiary: Default::default(),
-            })
-        })?
-        // xtversion effect — responds to CSI > q with our application name.
-        .on_xtversion(|_term| Some("ghostling-rs"))?
-        // color_scheme effect — responds to CSI ? 996 n.
-        // We don't have any API to query the OS color scheme, so we return
-        // false to silently ignore the query rather than guessing.
-        .on_color_scheme(|_term| None)?;
+        .register_effects(Handler { cols, rows, dims, pty })?
+        .with_on_pty_write()?
+        .with_on_size()?
+        .with_on_device_attributes()?
+        .with_on_xtversion()?
+        .with_on_color_scheme()?;
 
     // Create the objects used in rendering the terminal, including the
     // render state and various reusable iterators.
@@ -233,9 +242,11 @@ async fn main() -> Result<()> {
         // can send SIGWINCH to its foreground process group).
         if dims.update() {
             let (cols, rows) = dims.grid_size();
-            grid_size.set((cols, rows));
+            let handler = terminal.effect_handler_mut::<Handler>()?;
+            handler.cols = cols;
+            handler.rows = rows;
+            handler.pty.resize(dims);
             terminal.resize(cols, rows, dims.cell_width as u32, dims.cell_height as u32)?;
-            pty.resize(dims);
         }
 
         // Do different things based on whether the child process
@@ -254,11 +265,13 @@ async fn main() -> Result<()> {
 
                 // Write the composed response back to the PTY,
                 // and clear it in preparation of the next frame.
-                pty.write(&input.response);
+                let handler = terminal.effect_handler_mut::<Handler>()?;
+                handler.pty.write(&input.response);
                 input.response.clear();
 
-                match pty.read(&mut terminal) {
-                    Ok(_) => {}
+                let mut buf = [0u8; 4096];
+                match handler.pty.read(&mut buf) {
+                    Ok(len) => terminal.vt_write(&buf[..len]),
                     Err(PtyError::EndOfStream) => {
                         // EOF — the child's side of the pty is closed.
                         child = Child::Exited(pid);
@@ -301,11 +314,12 @@ async fn main() -> Result<()> {
         // vsync via `next_frame` regardless, so we have nothing to schedule
         // and the next tick simply happens on the next frame.
         let now_ms = u64::try_from(animation_clock.elapsed().as_millis())?;
-        terminal.kitty_graphics_animation_tick(now_ms)?;
+        let mut graphics = terminal.kitty_graphics()?;
+        graphics.tick_animation(now_ms)?;
 
         // Draw the current terminal screen.
         renderer.render_terminal(&terminal, dims, Some(&font))?;
-        next_frame().await
+        next_frame().await;
     }
 }
 
@@ -381,7 +395,7 @@ impl<'alloc> Renderer<'alloc> {
     /// font_size is the logical font size (before DPI scaling).
     fn render_terminal(
         &mut self,
-        terminal: &Terminal<'alloc, '_>,
+        terminal: &Terminal<'alloc>,
         dims: Dimensions,
         font: Option<&Font>,
     ) -> Result<()> {
@@ -463,7 +477,8 @@ impl<'alloc> Renderer<'alloc> {
 
         // Obtain the Kitty graphics storage from the terminal. We only need
         // it for the images' pixels. This is a reference valid until the next
-        // mutating terminal call.
+        // mutating terminal call. It's `Err(Error::Unsupported)` when libghostty
+        // was built without Kitty graphics, in which case there are no images to draw.
         let graphics = terminal.kitty_graphics();
 
         // Populate the row iterator from the current render state snapshot,
@@ -482,7 +497,7 @@ impl<'alloc> Renderer<'alloc> {
                 ImageLayer::BelowBackground,
                 dims,
                 grid,
-            )?
+            )?;
         }
 
         // Small padding from the window edges.
@@ -566,10 +581,10 @@ impl<'alloc> Renderer<'alloc> {
                     draw_text_ex(
                         &text,
                         x,
-                        y + FONT_SIZE as f32 + ROW_GAP,
+                        y + f32::from(FONT_SIZE) + ROW_GAP,
                         TextParams {
                             font,
-                            font_size: (FONT_SIZE as f32 * screen_dpi_scale()) as u16,
+                            font_size: (f32::from(FONT_SIZE) * screen_dpi_scale()) as u16,
                             color: color(fg),
                             ..Default::default()
                         },
@@ -585,10 +600,10 @@ impl<'alloc> Renderer<'alloc> {
                         draw_text_ex(
                             &text,
                             x + 1.0,
-                            y + FONT_SIZE as f32 + ROW_GAP,
+                            y + f32::from(FONT_SIZE) + ROW_GAP,
                             TextParams {
                                 font,
-                                font_size: (FONT_SIZE as f32 * screen_dpi_scale()) as u16,
+                                font_size: (f32::from(FONT_SIZE) * screen_dpi_scale()) as u16,
                                 color: color(fg),
                                 ..Default::default()
                             },
@@ -597,7 +612,6 @@ impl<'alloc> Renderer<'alloc> {
                 }
 
                 x += dims.cell_width;
-                continue;
             }
 
             y += dims.cell_height;
@@ -616,7 +630,7 @@ impl<'alloc> Renderer<'alloc> {
                 ImageLayer::BelowText,
                 dims,
                 grid,
-            )?
+            )?;
         }
 
         // Draw the cursor if visible.
@@ -629,8 +643,8 @@ impl<'alloc> Renderer<'alloc> {
             let cursor_color = colors.cursor.unwrap_or(colors.foreground);
 
             draw_rectangle(
-                PADDING + vp.x as f32 * dims.cell_width,
-                PADDING + vp.y as f32 * dims.cell_height,
+                PADDING + f32::from(vp.x) * dims.cell_width,
+                PADDING + f32::from(vp.y) * dims.cell_height,
                 dims.cell_width,
                 dims.cell_height,
                 color(cursor_color),
@@ -646,7 +660,7 @@ impl<'alloc> Renderer<'alloc> {
                 ImageLayer::AboveText,
                 dims,
                 grid,
-            )?
+            )?;
         }
 
         // The whole frame is drawn, so mark all of it clean at once so the
@@ -756,8 +770,8 @@ impl<'alloc> Renderer<'alloc> {
 }
 
 /// Convert Ghostty colors to macroquad colors
-fn color(rgb: RgbColor) -> Color {
-    let RgbColor { r, g, b } = rgb;
+fn color(rgb: color::Rgb) -> Color {
+    let color::Rgb { r, g, b } = rgb;
     color_u8!(r, g, b, 255)
 }
 
@@ -791,7 +805,10 @@ impl Dimensions {
         (cols, rows)
     }
     fn update(&mut self) -> bool {
-        if screen_width() == self.window_width && screen_height() == self.window_height {
+        let epsilon = 1e-6f32;
+        if (screen_width() - self.window_width).abs() < epsilon
+            && (screen_height() - self.window_height).abs() < epsilon
+        {
             return false;
         }
         self.window_width = screen_width();
@@ -838,7 +855,7 @@ impl<'alloc> Input<'alloc> {
     /// to the pty.  The encoder respects terminal modes (cursor key
     /// application mode, Kitty keyboard protocol, etc.) so we don't need
     /// to maintain our own escape-sequence tables.
-    fn handle_keyboard_input(&mut self, terminal: &Terminal<'alloc, '_>) -> Result<()> {
+    fn handle_keyboard_input(&mut self, terminal: &Terminal<'alloc>) -> Result<()> {
         // Drain printable characters from macroquad's input queue.  We collect
         // them into a single UTF-8 buffer so the encoder can attach text
         // to the key event.
@@ -923,7 +940,7 @@ impl<'alloc> Input<'alloc> {
     /// based on what the terminal application has requested.
     fn handle_mouse_input(
         &mut self,
-        terminal: &mut Terminal<'alloc, '_>,
+        terminal: &mut Terminal<'alloc>,
         dims: Dimensions,
     ) -> Result<()> {
         // Track whether any button is currently held — the encoder uses
@@ -955,7 +972,7 @@ impl<'alloc> Input<'alloc> {
                 padding_bottom: PADDING as u32,
                 padding_left: PADDING as u32,
                 padding_right: PADDING as u32,
-            })
+            })?
             .set_any_button_pressed(any_pressed)
             // Enable motion deduplication so the encoder suppresses redundant
             // motion events within the same cell.
@@ -1033,7 +1050,7 @@ impl<'alloc> Input<'alloc> {
                 // for a comfortable pace.  Delta is negative to scroll
                 // up (into history), positive to scroll down.
                 let scroll_delta: isize = (wheel_y * -2.5) as isize;
-                terminal.scroll_viewport(ScrollViewport::Delta(scroll_delta));
+                terminal.scroll_viewport(ScrollViewport::Delta(scroll_delta))?;
             }
         }
         Ok(())
@@ -1073,7 +1090,7 @@ impl<'alloc> Input<'alloc> {
     /// tracking get normal events, but Shift provides the common terminal-emulator
     /// escape hatch for selecting text anyway.
     fn selection_allowed_with_mods(
-        terminal: &Terminal<'alloc, '_>,
+        terminal: &Terminal<'alloc>,
         mods: key::Mods,
     ) -> Result<bool> {
         let mouse_tracking = terminal.is_mouse_tracking()?;
@@ -1087,30 +1104,30 @@ impl<'alloc> Input<'alloc> {
     /// Convert the current mouse position to a clamped viewport grid point.
     /// Clamping lets users start or continue a drag slightly outside the padded
     /// terminal area while still extending to the nearest visible cell.
-    fn mouse_viewport_point(terminal: &Terminal<'alloc, '_>, dims: Dimensions) -> Result<Point> {
+    fn mouse_viewport_point(terminal: &Terminal<'alloc>, dims: Dimensions) -> Result<Point> {
         let cols = terminal.cols()?;
         let rows = terminal.rows()?;
         let (xpos, ypos) = mouse_position();
 
         let x = if xpos > PADDING {
-            ((xpos - PADDING) / dims.cell_width).clamp(0.0, cols as f32) as u16
+            ((xpos - PADDING) / dims.cell_width).clamp(0.0, f32::from(cols)) as u16
         } else {
             0
         };
         let y = if ypos > PADDING {
-            ((ypos - PADDING) / dims.cell_height).clamp(0.0, rows as f32) as u32
+            ((ypos - PADDING) / dims.cell_height).clamp(0.0, f32::from(rows)) as u32
         } else {
             0
         };
 
-        Ok(Point::Viewport(PointCoordinate { x, y }))
+        Ok(Point::Viewport(Coordinate { x, y }))
     }
 
     // Decide whether the mouse is over an area where a selection drag can begin.
     // Blank cells are included because terminal selections can start in empty grid
     // space; the check is about selectable geometry, not text contents.
     fn mouse_over_selectable_text(
-        terminal: &Terminal<'alloc, '_>,
+        terminal: &Terminal<'alloc>,
         dims: Dimensions,
     ) -> Result<bool> {
         // Test the real terminal grid bounds rather than using the window dimensions:
@@ -1122,8 +1139,8 @@ impl<'alloc> Input<'alloc> {
         let (xpos, ypos) = mouse_position();
         let left = PADDING;
         let top = PADDING;
-        let right = left + cols as f32 * dims.cell_width;
-        let bottom = top + rows as f32 * dims.cell_height;
+        let right = left + f32::from(cols) * dims.cell_width;
+        let bottom = top + f32::from(rows) * dims.cell_height;
 
         if xpos < left || xpos >= right || ypos < top || ypos >= bottom {
             return Ok(false);
@@ -1249,14 +1266,14 @@ impl SelectionState<'_> {
     }
 
     /// Whether we currently have a selection and the mouse is kept down.
-    fn is_selecting(&self, terminal: &Terminal<'_, '_>) -> Result<bool> {
+    fn is_selecting(&self, terminal: &Terminal<'_>) -> Result<bool> {
         Ok(self.gesture.click_count(terminal)? > 0 && is_mouse_button_down(MouseButton::Left))
     }
 
     /// Update the selection state upon a left click.
     fn on_click(
         &mut self,
-        terminal: &Terminal<'_, '_>,
+        terminal: &Terminal<'_>,
         x: f32,
         y: f32,
         dims: Dimensions,
@@ -1264,19 +1281,18 @@ impl SelectionState<'_> {
         let point = Input::mouse_viewport_point(terminal, dims)?;
         let grid_ref = terminal.grid_ref(point)?;
 
-        let selection = self
-            .press_event
-            .set_repeat_distance(dims.cell_width.into())?
-            .set_time(self.start_time.elapsed())?
-            .set_position(x.into(), y.into())?
-            .apply(&mut self.gesture, terminal, grid_ref)?;
-
-        terminal.set_selection(selection.as_ref())?;
+        terminal.set_selection(
+            self.press_event
+                .set_repeat_distance(dims.cell_width.into())?
+                .set_time(self.start_time.elapsed())?
+                .set_position(x.into(), y.into())?
+                .apply(&mut self.gesture, terminal, grid_ref)?,
+        )?;
         Ok(())
     }
 
     /// Potentially reset the selection state when the mouse is released.
-    fn on_release(&mut self, terminal: &Terminal<'_, '_>, dims: Dimensions) -> Result<()> {
+    fn on_release(&mut self, terminal: &Terminal<'_>, dims: Dimensions) -> Result<()> {
         let point = Input::mouse_viewport_point(terminal, dims)?;
         // The point might fall outside the grid, which is completely okay in this case.
         let grid_ref = terminal.grid_ref(point).ok();
@@ -1289,7 +1305,7 @@ impl SelectionState<'_> {
     /// Update the selection state during and after a mouse drag.
     fn on_drag(
         &mut self,
-        terminal: &Terminal<'_, '_>,
+        terminal: &Terminal<'_>,
         x: f32,
         y: f32,
         dims: Dimensions,
@@ -1298,19 +1314,18 @@ impl SelectionState<'_> {
         let point = Input::mouse_viewport_point(terminal, dims)?;
         let grid_ref = terminal.grid_ref(point)?;
         let geometry = Geometry {
-                columns: terminal.cols()?.into(),
-                cell_width: dims.cell_width as u32,
-                padding_left: PADDING as u32,
-                screen_height: dims.window_height as u32,
-            };
+            columns: terminal.cols()?.into(),
+            cell_width: dims.cell_width as u32,
+            padding_left: PADDING as u32,
+            screen_height: dims.window_height as u32,
+        };
 
-        let selection = self
-            .drag_event
-            .set_rectangle(Input::selection_rectangle_mods(mods))?
-            .set_position(x.into(), y.into())?
-            .apply(&mut self.gesture, terminal, grid_ref, geometry)?;
-
-        terminal.set_selection(selection.as_ref())?;
+        terminal.set_selection(
+            self.drag_event
+                .set_rectangle(Input::selection_rectangle_mods(mods))?
+                .set_position(x.into(), y.into())?
+                .apply(&mut self.gesture, terminal, grid_ref, geometry)?,
+        )?;
         Ok(())
     }
 
@@ -1320,7 +1335,7 @@ impl SelectionState<'_> {
     /// changes on hover even when no mouse button event is being processed.
     fn update_mouse_cursor(
         &self,
-        terminal: &Terminal<'_, '_>,
+        terminal: &Terminal<'_>,
         dims: Dimensions,
         input_enabled: bool,
     ) -> Result<()> {
@@ -1397,19 +1412,19 @@ struct PngDecoder;
 
 impl DecodePng for PngDecoder {
     fn decode_png<'alloc>(
-        &mut self,
+        &self,
         alloc: &'alloc libghostty_vt::alloc::Allocator<'_>,
         data: &[u8],
     ) -> Option<DecodedImage<'alloc>> {
         // `macroquad` decodes the PNG image for us and converts it
         // to the correct RGBA8 pixel format automatically.
         let img = Image::from_file_with_format(data, Some(ImageFormat::Png)).ok()?;
-        let mut data = Bytes::new_with_alloc(alloc, img.bytes.len()).ok()?;
+        let mut data = Bytes::new_zeroed_in(alloc, img.bytes.len()).ok()?;
         data.copy_from_slice(&img.bytes);
 
         Some(DecodedImage {
-            width: img.width as u32,
-            height: img.height as u32,
+            width: u32::from(img.width),
+            height: u32::from(img.height),
             data,
         })
     }
@@ -1436,7 +1451,6 @@ mod pty {
         process::Command,
     };
 
-    use libghostty_vt::Terminal;
     use nix::{
         errno::Errno,
         fcntl::{self, OFlag},
@@ -1510,22 +1524,20 @@ mod pty {
         ///
         /// Because the fd is non-blocking, read() returns an error with
         /// EAGAIN once the kernel buffer is empty, at which point we stop.
-        pub fn read(&self, term: &mut Terminal) -> Result<(), PtyError> {
-            let mut buf = [0u8; 4096];
+        pub fn read(&self, buf: &mut [u8]) -> Result<usize, PtyError> {
             loop {
-                match nix::unistd::read(&self.0, &mut buf) {
+                match nix::unistd::read(&self.0, buf) {
                     // EOF -- the child closed its side of the pty.
-                    Ok(0) => return Err(PtyError::EndOfStream),
-                    Ok(len) => term.vt_write(&buf[..len]),
-
-                    // Distinguish "no data right now" from real errors.
-                    Err(Errno::EAGAIN) => return Ok(()),
-                    Err(Errno::EINTR) => continue, // retry the read
                     // On Linux, the slave closing often produces EIO rather
                     // than a clean EOF (read returning 0). Treat it the same.
-                    Err(Errno::EIO) => return Err(PtyError::EndOfStream),
+                    Ok(0) | Err(Errno::EIO) => return Err(PtyError::EndOfStream),
+                    Ok(len) => return Ok(len),
+
+                    // Distinguish "no data right now" from real errors.
+                    Err(Errno::EAGAIN) => return Ok(0),
+                    Err(Errno::EINTR) => {}, // retry the read
                     Err(err) => return Err(PtyError::OtherError(err)),
-                };
+                }
             }
         }
 
@@ -1539,7 +1551,7 @@ mod pty {
             while !remaining.is_empty() {
                 match nix::unistd::write(&self.0, remaining) {
                     Ok(len) => remaining = &remaining[len..],
-                    Err(Errno::EINTR) => continue,
+                    Err(Errno::EINTR) => {}
                     // EAGAIN or real error -- drop the remainder.
                     Err(_) => break,
                 }
