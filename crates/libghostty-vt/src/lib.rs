@@ -138,6 +138,23 @@ compile_error!("The `allocator_api` feature requires Rust 1.100 or newer.");
 
 pub use libghostty_vt_sys as ffi;
 
+/// An FFI string borrows; it cannot be built from an owned buffer that the
+/// conversion would drop, leaving a dangling pointer:
+///
+/// ```compile_fail
+/// let dangling = libghostty_vt::ffi::String::from(vec![b'x'; 4]);
+/// ```
+///
+/// Borrowing works:
+///
+/// ```
+/// let bytes = vec![b'x'; 4];
+/// let borrowed = libghostty_vt::ffi::String::from(&bytes[..]);
+/// assert_eq!(borrowed.len, 4);
+/// ```
+#[cfg(doctest)]
+pub struct FfiStringOnlyBorrows;
+
 // Make sure that `Terminal`'s own impl blocks (i.e. core functions)
 // are placed *before* any extra impl blocks from other modules,
 // e.g. Kitty Graphics extensions, Selection APIs

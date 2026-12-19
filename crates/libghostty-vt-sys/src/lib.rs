@@ -10,8 +10,6 @@ mod bindings;
 // that last regenerated the shared declarations.
 mod layouts;
 
-use core::ops::Deref;
-
 pub use bindings::*;
 
 /// Initialize a "sized" FFI object.
@@ -26,11 +24,16 @@ macro_rules! sized {
     }};
 }
 
-impl<S> From<S> for bindings::String
-where
-    S: Deref<Target = [u8]>,
-{
-    fn from(value: S) -> Self {
+/// Borrow a byte slice as an FFI string.
+///
+/// Only borrowed slices convert. An owned buffer (`Vec<u8>`, `Box<[u8]>`)
+/// passed by value would be dropped at the end of the call and leave the
+/// returned pointer dangling, from safe code; the earlier
+/// `impl<S: Deref<Target = [u8]>>` accepted exactly that.
+/// The result still carries no lifetime, so the slice must outlive every use
+/// of it, as at all call sites in `libghostty-vt`.
+impl<'a> From<&'a [u8]> for bindings::String {
+    fn from(value: &'a [u8]) -> Self {
         Self {
             ptr: value.as_ptr(),
             len: value.len(),
